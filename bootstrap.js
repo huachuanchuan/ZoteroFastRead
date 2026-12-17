@@ -501,7 +501,6 @@ let _backendExtractedExePath = "";
 let _backendManagedByAddon = false;
 let _lastBackendHealthyBaseURL = "";
 const BACKEND_BRIDGE_GLOBAL_NAME = "ZoteroFastReadEnsureLocalBackend";
-const BACKEND_STOP_BRIDGE_GLOBAL_NAME = "ZoteroFastReadStopLocalBackend";
 
 function install() {}
 
@@ -588,14 +587,8 @@ function installBackendBridge() {
   const ensureBridge = async function ensureFastReadLocalBackend() {
     return ensureBackendServerStarted();
   };
-  const stopBridge = async function stopFastReadLocalBackend() {
-    await forceStopBackendServer();
-    return true;
-  };
-
   try {
     globalThis[BACKEND_BRIDGE_GLOBAL_NAME] = ensureBridge;
-    globalThis[BACKEND_STOP_BRIDGE_GLOBAL_NAME] = stopBridge;
   }
   catch (_error) {
   }
@@ -604,10 +597,8 @@ function installBackendBridge() {
     const mainWin = Zotero.getMainWindow?.() || null;
     if (mainWin) {
       mainWin[BACKEND_BRIDGE_GLOBAL_NAME] = ensureBridge;
-      mainWin[BACKEND_STOP_BRIDGE_GLOBAL_NAME] = stopBridge;
       if (mainWin.wrappedJSObject) {
         mainWin.wrappedJSObject[BACKEND_BRIDGE_GLOBAL_NAME] = ensureBridge;
-        mainWin.wrappedJSObject[BACKEND_STOP_BRIDGE_GLOBAL_NAME] = stopBridge;
       }
     }
   }
@@ -622,18 +613,11 @@ function uninstallBackendBridge() {
   catch (_error) {
   }
   try {
-    delete globalThis[BACKEND_STOP_BRIDGE_GLOBAL_NAME];
-  }
-  catch (_error) {
-  }
-  try {
     const mainWin = Zotero.getMainWindow?.() || null;
     if (mainWin) {
       delete mainWin[BACKEND_BRIDGE_GLOBAL_NAME];
-      delete mainWin[BACKEND_STOP_BRIDGE_GLOBAL_NAME];
       if (mainWin.wrappedJSObject) {
         delete mainWin.wrappedJSObject[BACKEND_BRIDGE_GLOBAL_NAME];
-        delete mainWin.wrappedJSObject[BACKEND_STOP_BRIDGE_GLOBAL_NAME];
       }
     }
   }
@@ -654,7 +638,7 @@ async function ensureBackendServerStarted() {
   _backendStartPromise = (async () => {
     const requireBundledBackend = shouldRequireBundledBackendForCurrentOS();
 
-    if (!_backendExePath) {
+    if (!toExistingLocalFile(_backendExePath)) {
       _backendExePath = await resolveBackendExePath(_rootURI);
     }
 
@@ -1173,48 +1157,6 @@ async function stopBackendServer() {
     Zotero.logError(`fastRead: failed to stop backend process: ${error}`);
   }
   finally {
-    cleanupMaterializedBackendExecutable();
-  }
-}
-
-async function forceStopBackendServer() {
-  const processRef = _backendProcess;
-  _backendProcess = null;
-  _backendProcessObserver = null;
-  _backendManagedByAddon = false;
-  _backendStartPromise = null;
-
-  fastReadBootstrapLog("force stopping local backend after translation cancellation", "warn");
-
-  try {
-    await shutdownExistingLocalBackendServer();
-  }
-  catch (error) {
-    Zotero.debug(`fastRead: backend shutdown request during force stop failed: ${error}`);
-  }
-
-  try {
-    const down = await waitForBackendDown(1800, 150);
-    if (!down && processRef && typeof processRef.kill === "function") {
-      processRef.kill();
-    }
-  }
-  catch (error) {
-    if (processRef && typeof processRef.kill === "function") {
-      try {
-        processRef.kill();
-      }
-      catch (_innerError) {
-      }
-    }
-    Zotero.debug(`fastRead: backend force kill failed or was unnecessary: ${error}`);
-  }
-  finally {
-    try {
-      await waitForBackendDown(2500, 150);
-    }
-    catch (_error) {
-    }
     cleanupMaterializedBackendExecutable();
   }
 }
@@ -2245,8 +2187,9 @@ async function openBatchTranslateDialog(win) {
     running: false,
     cancelled: false,
     cancelInProgress: false,
-    savedConfig: null,
-    activeTaskIDs: new Set()
+    activeTasks: new Set(),
+    cancellationOutcomes: new Set(),
+    workers: null
   };
 
   const librarySelect = overlay.querySelector("#zdr-batch-library");
@@ -2431,33 +2374,33 @@ async function openBatchTranslateDialog(win) {
     closeBatchTranslateDialog(doc);
   };
 
+  const cancelActiveBatchTask = (task) => {
+    task.cancelPromise ??= cancelBatchTranslationTask(task).then((outcome) => {
+      state.cancellationOutcomes.add(outcome);
+    });
+    return task.cancelPromise;
+  };
+
   const cancelBatchAndClose = async () => {
     if (state.cancelInProgress) {
       return;
     }
     state.cancelInProgress = true;
     state.cancelled = true;
-    setStatus("正在取消翻译任务并停止后台进程，请稍候...", "info");
+    setStatus("正在取消本批翻译任务，请稍候...", "info");
     updateActionButtons();
 
-    const taskIDs = state.activeTaskIDs
-      ? Array.from(state.activeTaskIDs.values()).filter(Boolean)
-      : [];
-
-    try {
-      if (state.savedConfig && taskIDs.length) {
-        await Promise.allSettled(taskIDs.map((taskID) => cancelBatchTranslationTask(state.savedConfig, taskID)));
-      }
-      await forceStopBackendServer();
-    }
-    catch (error) {
-      Zotero.debug(`fastRead: batch cancellation cleanup failed: ${error}`);
-    }
-    finally {
-      setStatus("翻译已取消", "info");
-      showConnectionAlert("翻译已取消");
-      closeBatchTranslateDialog(doc);
-    }
+    await Promise.all(Array.from(state.activeTasks, cancelActiveBatchTask));
+    await state.workers;
+    const outcomes = state.cancellationOutcomes;
+    const message = outcomes.has("unconfirmed")
+      ? "已停止本批操作。部分任务的后台取消无法确认，服务可能仍在翻译。"
+      : outcomes.has("detached")
+        ? "已取消本批请求。其他请求仍在等待共享的翻译任务。"
+        : "本批翻译已停止。";
+    setStatus(message, "info");
+    showConnectionAlert(message);
+    closeBatchTranslateDialog(doc);
   };
 
   const applySelectAllPending = () => {
@@ -2571,8 +2514,9 @@ async function openBatchTranslateDialog(win) {
     }
 
     state.cancelled = false;
-    state.activeTaskIDs.clear();
-    state.savedConfig = null;
+    state.activeTasks.clear();
+    state.cancellationOutcomes.clear();
+    state.workers = null;
     setRunning(true);
     setProgress(0, true);
 
@@ -2587,7 +2531,6 @@ async function openBatchTranslateDialog(win) {
       }
 
       config.baseURL = baseURL;
-      state.savedConfig = config;
       setStatus(`已连接任务服务: ${baseURL}`);
 
       let completedCount = 0;
@@ -2608,25 +2551,25 @@ async function openBatchTranslateDialog(win) {
           renderList();
           setStatus(`正在翻译 ${Math.min(completedCount + 1, queue.length)}/${queue.length}: ${item.fileName}`);
 
-          let activeTaskID = "";
+          let task;
           try {
-            const createResult = await submitBatchTranslationTask(config, item);
-            activeTaskID = createResult.taskID || "";
-            item.taskID = activeTaskID;
-            if (activeTaskID) {
-              state.activeTaskIDs.add(activeTaskID);
-            }
+            task = await submitBatchTranslationTask(config, item);
+            item.taskID = task.taskID;
+            state.activeTasks.add(task);
             item.stateLabel = "任务已提交，等待服务端";
             renderList();
-            const completedTask = await pollBatchTaskUntilComplete(config, activeTaskID, () => state.cancelled, ({ progress, stage, status }) => {
+            const completedTask = await pollBatchTaskUntilComplete(task.config, task.taskID, () => state.cancelled, ({ progress, stage, status }) => {
               const pct = Math.max(0, Math.min(100, Math.round(Number(progress) || 0)));
               item.stateLabel = `${stage || status || "翻译中"} ${pct}%`;
               renderList();
               setStatus(`正在翻译 ${Math.min(completedCount + 1, queue.length)}/${queue.length}: ${item.fileName} - ${stage || status || "处理中"} ${pct}%`);
             });
+            if (state.cancelled) {
+              throw new Error("batch task cancelled");
+            }
             item.stateLabel = "正在下载译文";
             renderList();
-            await downloadBatchTaskOutput(config, item, completedTask);
+            await downloadBatchTaskOutput(task.config, item, completedTask);
             item.state = "done";
             item.stateLabel = "完成";
             item.translated = true;
@@ -2636,6 +2579,12 @@ async function openBatchTranslateDialog(win) {
           }
           catch (error) {
             if (state.cancelled) {
+              if (task) {
+                await cancelActiveBatchTask(task);
+              }
+              else {
+                state.cancellationOutcomes.add("unconfirmed");
+              }
               item.state = "pending";
               item.stateLabel = "已停止";
               continue;
@@ -2646,9 +2595,7 @@ async function openBatchTranslateDialog(win) {
             Zotero.logError(`fastRead batch translate failed for ${item.filePath}: ${error}`);
           }
           finally {
-            if (activeTaskID) {
-              state.activeTaskIDs.delete(activeTaskID);
-            }
+            state.activeTasks.delete(task);
           }
 
           completedCount += 1;
@@ -2658,7 +2605,8 @@ async function openBatchTranslateDialog(win) {
         }
       };
 
-      await Promise.all(Array.from({ length: maxParallel }, () => runNextTask()));
+      state.workers = Promise.all(Array.from({ length: maxParallel }, () => runNextTask()));
+      await state.workers;
 
       if (state.cancelled) {
         setStatus(`任务已停止。已完成 ${done} 个，失败 ${failed} 个。`);
@@ -4959,24 +4907,29 @@ function buildBatchDetailTaskURL(baseURL, taskID) {
   return `${normalized}/api/tasks/${encodedID}`;
 }
 
-async function cancelBatchTranslationTask(config, taskID) {
-  const detailURL = buildBatchDetailTaskURL(config?.baseURL, taskID);
-  if (!detailURL) {
-    return false;
+async function cancelBatchTranslationTask({ config, taskID, cancelToken, status }) {
+  if (["completed", "failed", "error"].includes(status)) {
+    return "finished";
   }
-
+  const detailURL = buildBatchDetailTaskURL(config.baseURL, taskID);
+  if (!detailURL || !cancelToken) {
+    return "unconfirmed";
+  }
   try {
     const response = await fetchWithTimeout(detailURL, {
       method: "DELETE",
-      headers: buildBatchRemoteHeaders(config),
+      headers: { ...buildBatchRemoteHeaders(config), "X-FastRead-Cancel-Token": cancelToken },
       credentials: "include"
-    }, 2500);
-    return response.ok;
+    }, 15000);
+    const payload = await response.json();
+    if (response.ok && ["stopped", "detached", "finished"].includes(payload?.cancellation)) {
+      return payload.cancellation;
+    }
   }
   catch (error) {
-    Zotero.debug(`fastRead: failed to cancel batch task ${taskID}: ${error}`);
-    return false;
+    Zotero.debug(`fastRead: failed to cancel batch task ${taskID}: ${error?.name || "error"}`);
   }
+  return "unconfirmed";
 }
 
 function sanitizeMultipartToken(value) {
@@ -5088,7 +5041,7 @@ function extractTaskStage(payload) {
 
 function extractTaskError(payload) {
   const task = payload?.task || payload?.data?.task || payload?.data || payload || {};
-  const value = task?.error || task?.message || payload?.message || "";
+  const value = task?.error || task?.message || payload?.detail || payload?.message || "";
   return String(value || "").trim();
 }
 
@@ -5194,7 +5147,9 @@ async function submitBatchTranslationTask(config, fileInfo) {
 
     return {
       taskID,
-      payload
+      status: extractTaskStatus(payload),
+      cancelToken: payload?.cancelToken || "",
+      config: { ...config, baseURL: candidateBase }
     };
   }
 
@@ -5214,7 +5169,6 @@ async function pollBatchTaskUntilComplete(config, taskID, shouldCancel = null, o
   const detailRequestTimeoutMs = resolveBatchDetailRequestTimeoutMs(config);
   while (Date.now() - startedAt < config.pollTimeoutMs) {
     if (typeof shouldCancel === "function" && shouldCancel()) {
-      await cancelBatchTranslationTask(config, taskID);
       throw new Error("batch task cancelled");
     }
 

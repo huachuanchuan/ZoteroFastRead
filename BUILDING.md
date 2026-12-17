@@ -1,43 +1,42 @@
 # fastRead Packaging Guide
 
-## Target Artifacts
+## Windows x64
 
-- `Zotero-DeepRead.xpi`: base plugin package (no bundled native backend)
-- `fastRead-Python.xpi`: plugin package with bundled native backend binaries
+Install Node.js and Windows x64 CPython 3.12. The build was verified with Python
+3.12.5. From the repository root, run:
 
-## Build Bundled Package
-
-Run:
-
-```bash
+```powershell
 node build-python.js
 ```
 
-Behavior:
+This creates a fresh virtual environment in `.fastread-build/`, installs wheels
+from PyPI using `requirements-win.lock`, runs `pip check`, builds the windowless
+PyInstaller backend, runs the BabelDOC CLI inside that executable, and writes
+`fastRead-Python.xpi`. The lock includes the official BabelDOC 0.8.2 Windows
+wheel, PyInstaller, and their transitive dependencies with SHA-256 hashes. If the Python launcher
+cannot find x64 Python 3.12, set `FASTREAD_PYTHON` to its `python.exe`.
 
-1. Includes core plugin files (`manifest.json`, `bootstrap.js`, `reader-script.js`, `server.py`, `bg.svg`)
-2. Scans `bin/` for prebuilt backend binaries:
-   - `bin/fastread-server.exe` (Windows)
-   - `bin/fastread-server-macos` (macOS)
-3. If current OS is Windows or macOS and its binary is missing, builds it locally with PyInstaller and adds it
-4. Produces `fastRead-Python.xpi`
+To build only `bin/fastread-server.exe`, run `build_server.bat`. It invokes the
+same build and CLI check. Close any process using that exact destination before
+replacing it. The build can also consume a local wheelhouse.
 
-Linux artifacts are intentionally excluded from universal validation and packaging.
-
-By default, the universal target is Windows + macOS.
-Missing Windows/macOS binaries are warnings unless strict mode is enabled.
-
-To enforce a strict universal release package, require both Windows/macOS binaries:
-
-```bash
-FASTREAD_STRICT_UNIVERSAL=1 node build-python.js
+```powershell
+py -3.12 -m pip download --only-binary=:all: -r requirements-win.lock -d .fastread-build/wheelhouse
+$env:FASTREAD_WHEELHOUSE = (Resolve-Path .fastread-build/wheelhouse).Path
+node build-python.js
+Get-FileHash fastRead-Python.xpi -Algorithm SHA256
 ```
 
-## Building Native Backends
+The XPI allowlist contains the plugin files and `bin/fastread-server.exe`.
+The included backend is for Windows x64. BabelDOC downloads and verifies its
+public layout model, fonts and tokenizer assets on first use if they are absent
+from its cache. For an offline deployment, prepare the assets with BabelDOC
+0.8.2's upstream `--generate-offline-assets` and `--restore-offline-assets`
+commands. Model API credentials come from the user's fastRead settings.
 
-Each backend binary must be built on its target OS, then copied into `bin/` using the names above.
+## Other targets
 
-- Windows: run `build_server.bat` to produce `bin/fastread-server.exe`
-- macOS: run `bash build_server_macos.sh` to produce `bin/fastread-server-macos`
-
-Windows build is configured to use PyInstaller `--noconsole` in `build-python.js`, so launching from Zotero avoids command prompt windows.
+`node build.js` produces the base `Zotero-DeepRead.xpi` for use with a separate
+translation server. The existing macOS backend script remains available
+(`bash build_server_macos.sh`). The Windows backend and lock were validated on
+Windows x64. macOS and Linux runtime compatibility require separate validation.

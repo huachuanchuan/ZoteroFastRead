@@ -136,8 +136,6 @@
       translatedScrollRoot: null,
       leftScrollRoot: null,
       leftPDFDoc: null,
-      scrollSyncSource: "",
-      scrollSyncReleaseTimer: 0,
       leftScrollRAF: 0,
       rightScrollRAF: 0,
       syncPollInterval: 0,
@@ -149,8 +147,6 @@
       _lastRightScrollTop: 0,
       _lastRightScrollLeft: 0,
       suppressSyncUntil: 0,
-      _leftSuppressUntil: 0,
-      _rightSuppressUntil: 0,
       scaleSyncSource: "",
       scaleSyncReleaseTimer: 0,
       suppressScaleSyncUntil: 0,
@@ -164,9 +160,8 @@
       _rightViewListener: null,
       _leftViewEventBus: null,
       _rightViewEventBus: null,
-      remoteTaskID: null,
+      remoteTask: null,
       remoteTaskPolling: false,
-      remoteTaskConfig: null,
       _translationCancelRequested: false,
       sidebarWorkflowStarted: false,
       translatedLoadRetryCount: 0,
@@ -211,7 +206,7 @@
     if (!session || session.destroyed) {
       return;
     }
-    void cancelActiveTranslation(session, { forceBackend: true, notify: true });
+    cancelActiveTranslation(session, false);
     session.destroyed = true;
     session.translatedLoadToken = Number(session.translatedLoadToken || 0) + 1;
 
@@ -2102,99 +2097,53 @@
     }
   }
 
-  async function stopLocalBackendFromReader() {
-    const bridgeName = "ZoteroFastReadStopLocalBackend";
-    const candidates = [];
-    try {
-      candidates.push(globalThis, globalThis?.wrappedJSObject);
-    }
-    catch (_error) {
-    }
-    try {
-      const mainWin = Zotero.getMainWindow?.() || null;
-      candidates.push(mainWin, mainWin?.wrappedJSObject);
-    }
-    catch (_error) {
-    }
-
-    for (const candidate of candidates) {
-      try {
-        const stopBridge = candidate?.[bridgeName];
-        if (typeof stopBridge === "function") {
-          await stopBridge();
-          return true;
-        }
+  async function reportReaderCancellation(session, task, notify = session._translationCancelNotify) {
+    let message = "已停止提交翻译任务";
+    if (task) {
+      message = "已停止等待。后台取消无法确认，服务可能仍在翻译。";
+      if (["completed", "failed", "error"].includes(task.status)) {
+        message = "翻译任务已结束";
       }
-      catch (error) {
-        fastReadLog(`stop backend bridge failed: ${getSafeErrorText(error)}`, "warn");
-      }
-    }
-
-    let requested = false;
-    for (const candidate of LOCAL_REMOTE_BASE_URL_CANDIDATES) {
-      const base = trimTrailingSlash(candidate);
-      if (!base) {
-        continue;
-      }
-      try {
-        await fetchWithTimeout(`${base}/shutdown`, { method: "POST", cache: "no-store" }, 1200);
-        requested = true;
-      }
-      catch (_error) {
-      }
-    }
-    return requested;
-  }
-
-  async function cancelActiveTranslation(session, options = {}) {
-    if (!session || session._translationCancelRequested) {
-      return false;
-    }
-
-    const taskID = String(session.remoteTaskID || "").trim();
-    const active = !!taskID || !!session.remoteTaskPolling;
-    if (!active) {
-      return false;
-    }
-
-    session._translationCancelRequested = true;
-    session.remoteTaskPolling = false;
-    try {
-      setStatus(session, "翻译服务已取消", "info");
-      setTranslationProgress(session, session.translationProgress || 0, "翻译服务已取消", false);
-    }
-    catch (_error) {
-    }
-    if (options.notify) {
-      showReaderAlert("翻译服务已取消");
-    }
-
-    const config = session.remoteTaskConfig || getRemoteTaskConfig();
-    let taskCancelled = false;
-    if (taskID) {
-      const detailURL = buildRemoteTaskDetailURL(config, taskID);
-      if (detailURL) {
+      else if (task.cancelToken) {
+        const detailURL = buildRemoteTaskDetailURL(task.config, task.id);
         try {
           const response = await fetchWithTimeout(detailURL, {
             method: "DELETE",
-            headers: buildRemoteHeaders(config),
+            headers: { ...buildRemoteHeaders(task.config), "X-FastRead-Cancel-Token": task.cancelToken },
             credentials: "include"
-          }, 2500);
-          taskCancelled = response.ok;
+          }, 15000);
+          const payload = await response.json();
+          if (response.ok) {
+            const messages = {
+              stopped: "后台翻译任务已停止",
+              detached: "已取消本次请求。其他请求仍在等待共享的翻译任务。",
+              finished: "翻译任务已结束"
+            };
+            message = messages[payload?.cancellation] || message;
+          }
         }
         catch (error) {
-          fastReadLog(`cancel task ${taskID} failed: ${getSafeErrorText(error)}`, "warn");
+          fastReadLog(`cancel task ${task.id} failed: ${error?.name || "error"}`, "warn");
         }
       }
     }
-
-    if (options.forceBackend || !taskCancelled) {
-      await stopLocalBackendFromReader();
+    if (!session.destroyed) {
+      setStatus(session, message, "info");
     }
+    if (notify) {
+      showReaderAlert(message);
+    }
+  }
 
-    session.remoteTaskID = null;
-    session.remoteTaskConfig = null;
-    return true;
+  function cancelActiveTranslation(session, notify = true) {
+    if (!session?.remoteTaskPolling || session._translationCancelRequested) {
+      return;
+    }
+    session._translationCancelRequested = true;
+    session._translationCancelNotify = notify;
+    if (session.remoteTask) {
+      void reportReaderCancellation(session, session.remoteTask);
+    }
   }
 
   function isReachableTaskAPIResponse(response) {
@@ -2819,12 +2768,26 @@
 
   function extractTaskError(payload) {
     const task = extractTaskPayload(payload) || payload || {};
-    const err = task?.error || task?.message || payload?.message || "";
+    const err = task?.error || task?.message || payload?.detail || payload?.message || "";
     return String(err || "").trim();
   }
 
   async function requestTranslatedPDFViaAPI(session) {
+    if (session.remoteTaskPolling) {
+      return;
+    }
+    session.remoteTaskPolling = true;
     session._translationCancelRequested = false;
+    try {
+      await submitAndLoadTranslation(session);
+    }
+    finally {
+      session.remoteTaskPolling = false;
+      session.remoteTask = null;
+    }
+  }
+
+  async function submitAndLoadTranslation(session) {
     try {
       const sourcePath = await getSourcePDFPathForSession(session);
       if (sourcePath) {
@@ -2854,7 +2817,6 @@
       throw new Error("未配置任务 API Base URL，且未在本机发现可用服务。请在 Windows 侧访问本地服务端口（建议 0.0.0.0:8000 / :18000 / :28000），或在首选项手动填写 Base URL。");
     }
     config.baseURL = resolvedBaseURL;
-    session.remoteTaskConfig = { ...config };
 
     const createURL = buildRemoteCreateTaskURL(config);
     if (!createURL) {
@@ -2889,7 +2851,11 @@
     }
     const multipart = buildMultipartRequestBody(file, multipartFields);
 
-    session.remoteTaskPolling = true;
+    if (session._translationCancelRequested || session.destroyed) {
+      await reportReaderCancellation(session, null);
+      return;
+    }
+
     try {
       const submitCreateTask = async (targetConfig) => {
         const headers = buildRemoteHeaders(targetConfig);
@@ -2911,12 +2877,12 @@
 
       let { response: createResponse, payload: createPayload, targetCreateURL } = await submitCreateTask(config);
 
-      if (!createResponse.ok && createResponse.status === 404) {
+      if (!session._translationCancelRequested && !createResponse.ok && createResponse.status === 404) {
         setStatus(session, `任务接口返回 404（${targetCreateURL}），正在自动回退本地服务...`, "info");
         writePref(PREF_KEYS.remoteBaseURL, "");
 
         const fallbackBaseURL = await resolveRemoteTaskBaseURL({ ...config, baseURL: "" }, session);
-        if (fallbackBaseURL) {
+        if (fallbackBaseURL && !session._translationCancelRequested) {
           config.baseURL = fallbackBaseURL;
           ({ response: createResponse, payload: createPayload, targetCreateURL } = await submitCreateTask(config));
         }
@@ -2932,8 +2898,16 @@
         throw new Error("创建任务成功，但响应中没有任务 ID。");
       }
 
-      session.remoteTaskID = taskID;
-      session.remoteTaskConfig = { ...config };
+      session.remoteTask = {
+        id: taskID,
+        config: { ...config },
+        status: extractTaskStatus(createPayload),
+        cancelToken: extractTaskPayload(createPayload)?.cancelToken || ""
+      };
+      if (session._translationCancelRequested || session.destroyed) {
+        await reportReaderCancellation(session, session.remoteTask);
+        return;
+      }
       const initialStage = extractTaskStage(createPayload) || `任务已创建 (#${taskID})，正在等待译文 PDF`;
       const initialProgress = Math.max(0, Math.min(100, Math.round(extractTaskProgress(createPayload))));
       setStatus(session, `${initialStage} (${initialProgress}%)`, "info");
@@ -2962,10 +2936,16 @@
           throw new Error(`查询任务状态失败: ${message}`);
         }
 
+        if (session._translationCancelRequested || session.destroyed) {
+          return;
+        }
         const dualUrl = extractDualOutputUrl(detailPayload);
         if (dualUrl) {
           const resolvedOutputURL = normalizeTranslatedPDFURL(dualUrl);
           const imported = await downloadAndImportPDF(session, resolvedOutputURL);
+          if (session._translationCancelRequested || session.destroyed) {
+            return;
+          }
           session.translatedAttachmentItem = null;
           session.translatedAttachmentPath = String(imported.localFilePath || "").trim();
           const trustedLocalURL = toFileURI(imported.localFilePath);
@@ -2976,8 +2956,6 @@
           setStatus(session, "译文已保存到原文目录，正在加载本地译文...", "info");
           setTranslationProgress(session, 98, "正在加载译文", true);
           await loadTranslatedPDF(session, trustedLocalURL);
-          session.remoteTaskID = null;
-          session.remoteTaskConfig = null;
           return;
         }
 
@@ -3000,8 +2978,17 @@
 
       throw new Error("等待翻译输出 URL 超时。请检查任务中心是否仍在运行。");
     }
-    finally {
-      session.remoteTaskPolling = false;
+    catch (error) {
+      if (!session._translationCancelRequested) {
+        throw error;
+      }
+      if (!session.remoteTask) {
+        const message = "已停止等待任务响应。后台取消无法确认，服务可能仍在翻译。";
+        setStatus(session, message, "info");
+        if (session._translationCancelNotify) {
+          showReaderAlert(message);
+        }
+      }
     }
   }
 
@@ -3135,7 +3122,7 @@
       updateSyncBadge(session, `Sync: ${getSyncMode()}`);
     }
     else {
-      setStatus(session, "译文 PDF 已加载。当前页面跨域，仅支持原文->译文单向同步。", "info");
+      setStatus(session, "译文 PDF 已加载，正在等待两侧页面就绪。", "info");
       scheduleSyncRetry(session);
       updateSyncBadge(session, "Sync: limited");
     }
@@ -3178,6 +3165,7 @@
         Zotero.logError(`[fastRead] scheduled setupSync retry failed: ${getSafeErrorText(error)}`);
       }
       if (ready) {
+        setStatus(session, "译文 PDF 已加载，双向同步已开启。", "success");
         updateSyncBadge(session, `Sync: ${getSyncMode()}`);
         return;
       }
@@ -3744,7 +3732,8 @@
     detachSync(session);
     fastReadLog(`setupSync begin: originalHidden=${!!session.originalHidden}, hasTranslatedFrame=${!!session.translatedFrame}`);
 
-    let sourcePDFDoc = session.leftPDFDoc || session.reader?._iframeWindow?.document || session.doc;
+    let sourcePDFDoc = resolvePDFDocFromLeftPane(session.leftPane, getActiveReaderHostDoc(session))
+      || session.leftPDFDoc;
     if (!sourcePDFDoc) {
       fastReadLog("setupSync unavailable: source PDF document missing", "warn");
       return false;
@@ -3785,6 +3774,11 @@
     }
     if (rightSurface?.doc) {
       rightDoc = rightSurface.doc;
+    }
+    if (!hasPDFPages(sourcePDFDoc) || !hasPDFPages(rightDoc)) {
+      // Zotero can recreate the PDF viewer when its iframe is moved during enable.
+      // Let the existing retry attach to both live page surfaces once they render.
+      return false;
     }
 
     const leftApp = leftSurface?.app || getPDFAppFromDoc(sourcePDFDoc);
@@ -3858,24 +3852,8 @@
       }
     };
 
-    const scheduleScrollUnlock = (side, sourceRoot) => {
-      if (session.scrollSyncReleaseTimer) {
-        clearTimeout(session.scrollSyncReleaseTimer);
-        session.scrollSyncReleaseTimer = 0;
-      }
-
-      session.scrollSyncSource = side;
-      const sourceWin = getNodeWindow(sourceRoot, sourcePDFDoc) || globalThis;
-      const setTimer = typeof sourceWin?.setTimeout === "function"
-        ? sourceWin.setTimeout.bind(sourceWin)
-        : setTimeout;
-      session.scrollSyncReleaseTimer = setTimer(() => {
-        if (session.scrollSyncSource === side) {
-          session.scrollSyncSource = "";
-        }
-        session.scrollSyncReleaseTimer = 0;
-      }, 450);
-    };
+    const syncedPositions = new Map();
+    const scrollPosition = (root) => [root.scrollTop, root.scrollLeft, root.scrollHeight, root.scrollWidth];
 
     const rememberCurrentScrollState = () => {
       try {
@@ -3888,26 +3866,22 @@
       }
     };
 
-    const getSideSuppressKey = (side) => side === "left" ? "_leftSuppressUntil" : "_rightSuppressUntil";
-    const isSideSuppressed = (side) => Date.now() < Number(session[getSideSuppressKey(side)] || 0);
-    const suppressSide = (side, durationMs = 650) => {
-      session[getSideSuppressKey(side)] = Date.now() + durationMs;
-    };
-
-    const runScrollSync = (side, sourceRoot, targetRoot, sourceDoc, targetDoc) => {
-      if (session.scrollSyncSource && session.scrollSyncSource !== side) {
+    const runScrollSync = (sourceRoot, targetRoot, sourceDoc, targetDoc) => {
+      const position = scrollPosition(sourceRoot);
+      const previous = syncedPositions.get(sourceRoot);
+      if (previous && position.every((value, index) => value === previous[index])) {
         return;
       }
 
-      scheduleScrollUnlock(side, sourceRoot);
-      suppressSide(side === "left" ? "right" : "left");
-
+      syncedPositions.set(sourceRoot, position);
       if (syncMode === "page") {
         syncByPagePosition(sourceDoc, targetDoc, sourceRoot, targetRoot);
       }
       else {
         syncByRatio(sourceRoot, targetRoot);
       }
+      // Ignore the follower's echoed event only while it is still at our position.
+      syncedPositions.set(targetRoot, scrollPosition(targetRoot));
       rememberCurrentScrollState();
     };
 
@@ -3939,20 +3913,12 @@
         detachSync(session);
         return;
       }
-      if (isSideSuppressed("left")) {
-        rememberCurrentScrollState();
-        return;
-      }
       try {
         queueScrollSync("left", leftRoot, () => {
           if (!isSessionAlive(session) || !leftRoot || !session.translatedScrollRoot) {
             return;
           }
-          if (isSideSuppressed("left")) {
-            rememberCurrentScrollState();
-            return;
-          }
-          runScrollSync("left", leftRoot, session.translatedScrollRoot, sourcePDFDoc, rightDoc);
+          runScrollSync(leftRoot, session.translatedScrollRoot, sourcePDFDoc, rightDoc);
         });
       }
       catch (error) {
@@ -3966,20 +3932,12 @@
         detachSync(session);
         return;
       }
-      if (isSideSuppressed("right")) {
-        rememberCurrentScrollState();
-        return;
-      }
       try {
         queueScrollSync("right", session.translatedScrollRoot, () => {
           if (!isSessionAlive(session) || !leftRoot || !session.translatedScrollRoot) {
             return;
           }
-          if (isSideSuppressed("right")) {
-            rememberCurrentScrollState();
-            return;
-          }
-          runScrollSync("right", session.translatedScrollRoot, leftRoot, rightDoc, sourcePDFDoc);
+          runScrollSync(session.translatedScrollRoot, leftRoot, rightDoc, sourcePDFDoc);
         });
       }
       catch (error) {
@@ -4024,15 +3982,6 @@
       session._lastRightScrollTop = rightTop;
       session._lastRightScrollLeft = rightLeft;
 
-      if (session.scrollSyncSource) {
-        return;
-      }
-      if (leftChanged && isSideSuppressed("left")) {
-        return;
-      }
-      if (rightChanged && isSideSuppressed("right")) {
-        return;
-      }
       if (leftChanged && !rightChanged) {
         syncFromLeft();
       }
@@ -4253,9 +4202,6 @@
     catch (_error) {
     }
 
-    if (session.scrollSyncReleaseTimer) {
-      clearTimeout(session.scrollSyncReleaseTimer);
-    }
     if (session.scaleSyncReleaseTimer) {
       clearTimeout(session.scaleSyncReleaseTimer);
     }
@@ -4290,9 +4236,7 @@
     session._rightViewListener = null;
     session._leftViewEventBus = null;
     session._rightViewEventBus = null;
-    session.scrollSyncSource = "";
     session.scaleSyncSource = "";
-    session.scrollSyncReleaseTimer = 0;
     session.scaleSyncReleaseTimer = 0;
     session.leftScrollRAF = 0;
     session.rightScrollRAF = 0;
@@ -4305,8 +4249,6 @@
     session._lastRightScrollTop = 0;
     session._lastRightScrollLeft = 0;
     session.suppressSyncUntil = 0;
-    session._leftSuppressUntil = 0;
-    session._rightSuppressUntil = 0;
     session.suppressScaleSyncUntil = 0;
     session.leftScrollRoot = null;
     session.translatedScrollRoot = null;
@@ -4389,7 +4331,7 @@
   }
 
   function disableFastReadMode(session) {
-    void cancelActiveTranslation(session, { forceBackend: true, notify: true });
+    cancelActiveTranslation(session);
     clearHighlight(session);
     detachSync(session);
     revokeTranslatedBlobURL(session);
@@ -4423,8 +4365,6 @@
     session.translatedReaderWindow = null;
     session.originalHidden = false;
     session.leftPDFDoc = null;
-    session.remoteTaskID = null;
-    session.remoteTaskPolling = false;
     session.sidebarWorkflowStarted = false;
     session.translatedOnce = false;
     session.fastReadEnabled = false;

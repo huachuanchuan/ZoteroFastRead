@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "fastRead",
-  "version": "0.4.1",
+  "version": "0.4.3",
   "description": "Moonlight-style split-view PDF translation with coordinate-mapped hover highlights for Zotero 7–10.",
   "icons": {
     "32": "bg.svg",

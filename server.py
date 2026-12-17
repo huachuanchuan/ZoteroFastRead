@@ -7,6 +7,8 @@ from pathlib import Path
 
 
 def _resolve_startup_log_path() -> Path:
+    if os.environ.get("FASTREAD_DATA_DIR"):
+        return Path(os.environ["FASTREAD_DATA_DIR"]) / "startup.log"
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA")
         if base:
@@ -31,42 +33,33 @@ _startup_log("module import start")
 import asyncio
 import functools
 import hashlib
-import importlib
+import logging
+import multiprocessing as mp
 import json
 import re
 import signal
 import shutil
 import socket
-import subprocess
-import threading
+import tempfile
 import textwrap
+import traceback
 import uuid
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from importlib.metadata import PackageNotFoundError, version
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 _startup_log("stdlib imports complete")
 
 import requests
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
 _startup_log("web/pdf imports complete")
-
-_ORIG_MD5 = hashlib.md5
-try:
-    _ORIG_MD5(b"", usedforsecurity=False)
-except TypeError:
-    def _md5_compat(*args, **kwargs):
-        kwargs.pop("usedforsecurity", None)
-        return _ORIG_MD5(*args, **kwargs)
-
-    hashlib.md5 = _md5_compat
 
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase import pdfmetrics
@@ -86,6 +79,8 @@ ROOT = Path(__file__).resolve().parent
 
 
 def resolve_data_dir() -> Path:
+    if os.environ.get("FASTREAD_DATA_DIR"):
+        return Path(os.environ["FASTREAD_DATA_DIR"]).resolve()
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
@@ -108,7 +103,18 @@ MAX_PAGE_CHARS = 6000
 
 _BABELDOC_CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
 _ANTHROPIC_MESSAGES_SUFFIX = "/messages"
-_FASTREAD_BABELDOC_RUNNER_FLAG = "--fastread-babeldoc"
+BACKEND_API_VERSION = "0.4.0"
+# Bump when the bridge changes output or cache semantics.
+CACHE_VERSION = 1
+logger = logging.getLogger(__name__)
+
+
+def babeldoc_version() -> str:
+    try:
+        return version("BabelDOC")
+    except PackageNotFoundError:
+        return "unavailable"
+
 
 
 class TaskInfo(BaseModel):
@@ -143,15 +149,23 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     except Exception:
         # Continue with fallback font if CID font registration fails.
         pass
+    _app.state.translation_slots = asyncio.Semaphore(2)
     _startup_log("lifespan startup complete")
-    yield
+    try:
+        yield
+    finally:
+        active = list(TASK_RUNNERS)
+        for task_id in active:
+            stop_task(TASKS[task_id])
+        await asyncio.gather(*(TASK_RUNNERS[task_id] for task_id in active), return_exceptions=True)
 
 
 app = FastAPI(title="fastRead Local Translation Bridge", version="0.2.0", lifespan=lifespan)
 TASKS: Dict[str, TaskInfo] = {}
 TASK_KEY_CACHE: Dict[str, str] = {}
 _translate_pool = ThreadPoolExecutor(max_workers=5)
-_babeldoc_invocation_lock = threading.Lock()
+TASK_RUNNERS: dict[str, asyncio.Task] = {}
+TASK_SUBSCRIBERS: dict[str, set[str]] = {}
 
 app.add_middleware(
     CORSMiddleware,
@@ -170,21 +184,6 @@ def utc_now_iso() -> str:
 def ensure_dirs() -> None:
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        (Path.home() / ".cache" / "babeldoc").mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
-
-
-def compute_pdf_hash(path: Path) -> str:
-    md5 = hashlib.md5(usedforsecurity=False)
-    with Path(path).open("rb") as source:
-        while True:
-            chunk = source.read(8192)
-            if not chunk:
-                break
-            md5.update(chunk)
-    return md5.hexdigest()
 
 
 def trim_trailing_slash(value: str) -> str:
@@ -291,41 +290,23 @@ def resolve_openai_base_url(endpoint: str) -> str:
     return normalized
 
 
-def serialize_cache_model_config(model_config: Dict[str, Any]) -> str:
-    if not model_config:
-        return ""
-    try:
-        return json.dumps(model_config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    except Exception:
-        return str(model_config)
-
-
 def build_task_cache_key(
-    *,
-    pdf_hash: str,
-    source_lang: str,
-    target_lang: str,
-    engine: str,
-    provider_config_id: Optional[str],
-    model_config: Dict[str, Any],
+    pdf_hash: str, source_lang: str, target_lang: str, engine: str,
+    provider_config_id: Optional[str], model_config: Dict[str, Any], api_key: str,
 ) -> str:
-    source = str(source_lang or "").strip().lower()
-    target = str(target_lang or "").strip().lower()
-    engine_name = str(engine or "").strip().lower()
-    provider = str(provider_config_id or "").strip()
-    model_name = resolve_model(engine, model_config)
-    endpoint = resolve_endpoint(model_config)
-    model_config_json = serialize_cache_model_config(model_config)
-    return "|".join([
-        str(pdf_hash or "").strip().lower(),
-        source,
-        target,
-        engine_name,
-        provider,
-        str(model_name or "").strip(),
-        str(endpoint or "").strip(),
-        model_config_json,
-    ])
+    qps = resolve_babeldoc_qps()
+    settings = [
+        CACHE_VERSION, BACKEND_API_VERSION, babeldoc_version(),
+        pdf_hash, source_lang, target_lang, engine, provider_config_id,
+        resolve_model(engine, model_config), resolve_endpoint(model_config), model_config,
+        hashlib.sha256(api_key.encode()).hexdigest(),
+        _is_true_env("FASTREAD_ENABLE_BABELDOC", True),
+        _is_true_env("FASTREAD_ALLOW_PLAIN_FALLBACK", False),
+        qps, resolve_babeldoc_pool_workers(qps),
+        os.environ.get("FASTREAD_BABELDOC_MAX_PAGES_PER_PART"),
+        should_skip_babeldoc_scanned_detection(),
+    ]
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
 
 def resolve_babeldoc_qps() -> str:
@@ -371,227 +352,18 @@ async def run_blocking_in_thread(func, /, *args, **kwargs):
     return await loop.run_in_executor(None, bound)
 
 
-def _patch_babeldoc_progress_for_headless(babeldoc_main: Any):
-    original = getattr(babeldoc_main, "create_progress_handler", None)
-    if not callable(original):
-        return None
-
-    def silent_progress_handler(_config, show_log: bool = False):
-        _ = show_log
-        return nullcontext(), (lambda _event: None)
-
-    setattr(babeldoc_main, "create_progress_handler", silent_progress_handler)
-    return original
-
-
-def _safe_restore_babeldoc_progress_handler(babeldoc_main: Any, original_handler: Any) -> None:
-    if original_handler is None:
-        return
-    setattr(babeldoc_main, "create_progress_handler", original_handler)
-
-
-def _safe_write_stderr(message: str) -> None:
-    text = f"{message}\n"
-    try:
-        if sys.stderr is not None:
-            _ = sys.stderr.write(text)
-            sys.stderr.flush()
-            return
-    except Exception:
-        pass
-
-    try:
-        os.write(2, text.encode("utf-8", errors="replace"))
-    except Exception:
-        pass
-
-
 def is_frozen_runtime() -> bool:
     return bool(getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"))
 
 
 def _resolve_babeldoc_outputs(output_dir: Path, target_lang: str) -> Dict[str, Path]:
-    lang = str(target_lang or "").strip()
-    lang_variants = {
-        lang,
-        lang.lower(),
-        lang.replace("-", "_"),
-        lang.replace("_", "-"),
-    }
-    lang_variants = {value for value in lang_variants if value}
-
-    def _collect_candidates(patterns: List[str]) -> List[Path]:
-        seen: Dict[str, Path] = {}
-        for pattern in patterns:
-            for candidate in output_dir.rglob(pattern):
-                key = str(candidate).lower()
-                if key not in seen:
-                    seen[key] = candidate
-        return list(seen.values())
-
-    dual_patterns: List[str] = []
-    mono_patterns: List[str] = []
-    for candidate_lang in lang_variants:
-        dual_patterns.extend([
-            f"*.{candidate_lang}.dual.pdf",
-            f"*.{candidate_lang}_dual.pdf",
-            f"*.{candidate_lang}-dual.pdf",
-        ])
-        mono_patterns.extend([
-            f"*.{candidate_lang}.mono.pdf",
-            f"*.{candidate_lang}_mono.pdf",
-            f"*.{candidate_lang}-mono.pdf",
-        ])
-
-    dual_patterns.extend([
-        "*.dual.pdf",
-        "*_dual.pdf",
-        "*-dual.pdf",
-    ])
-    mono_patterns.extend([
-        "*.mono.pdf",
-        "*_mono.pdf",
-        "*-mono.pdf",
-    ])
-
-    dual_candidates = _collect_candidates(dual_patterns)
-    mono_candidates = _collect_candidates(mono_patterns)
-
-    all_pdf_candidates = _collect_candidates(["*.pdf"])
-    if not dual_candidates:
-        dual_candidates = [
-            path for path in all_pdf_candidates
-            if "dual" in path.name.lower() and "temp_" not in path.name.lower()
-        ]
-    if not mono_candidates:
-        mono_candidates = [
-            path for path in all_pdf_candidates
-            if "mono" in path.name.lower() and "temp_" not in path.name.lower()
-        ]
-
-    dual_path = _pick_latest_file(dual_candidates)
-    mono_path = _pick_latest_file(mono_candidates)
-
-    if not dual_path and not mono_path:
-        non_temp_pdfs = [
-            path for path in all_pdf_candidates
-            if "temp_" not in path.name.lower()
-        ]
-        latest_pdf = _pick_latest_file(non_temp_pdfs) or _pick_latest_file(all_pdf_candidates)
-        if latest_pdf:
-            dual_path = latest_pdf
-            mono_path = latest_pdf
-        else:
-            preview = ", ".join(path.name for path in all_pdf_candidates[:10])
-            raise RuntimeError(
-                "BabelDOC finished but no translated PDF output was found"
-                + (f" (found: {preview})" if preview else "")
-                + "."
-            )
-
-    if not dual_path:
-        dual_path = mono_path
-
-    if not mono_path:
-        mono_path = dual_path
-
-    if dual_path is None or mono_path is None:
-        raise RuntimeError("BabelDOC output resolution failed unexpectedly.")
-
-    return {
-        "dual": dual_path,
-        "mono": mono_path,
-    }
-
-
-def _run_babeldoc_in_process(command_tail: List[str], output_dir: Path, target_lang: str) -> Dict[str, Path]:
-    try:
-        babeldoc_main = importlib.import_module("babeldoc.main")
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"BabelDOC import failed in packaged runtime: {exc}")
-
-    with _babeldoc_invocation_lock:
-        argv_backup = list(sys.argv)
-        original_progress_handler = _patch_babeldoc_progress_for_headless(babeldoc_main)
-        try:
-            sys.argv = ["babeldoc", *command_tail]
-            babeldoc_main.cli()
-        except SystemExit as exc:
-            code = exc.code if isinstance(exc.code, int) else 1
-            if code != 0:
-                raise RuntimeError(f"BabelDOC CLI exited with code {code}.")
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"BabelDOC in-process execution failed: {exc}")
-        finally:
-            _safe_restore_babeldoc_progress_handler(babeldoc_main, original_progress_handler)
-            sys.argv = argv_backup
-
-    return _resolve_babeldoc_outputs(output_dir, target_lang)
-
-
-def _extract_babeldoc_error(stdout: str, stderr: str) -> str:
-    lines = [line.strip() for line in f"{stdout or ''}\n{stderr or ''}".splitlines() if line.strip()]
-    if not lines:
-        return ""
-
-    for line in reversed(lines):
-        lower = line.lower()
-        if "error" in lower or "traceback" in lower or "exception" in lower:
-            return line
-    return lines[-1]
-
-
-def _run_babeldoc_command(command: List[str]) -> subprocess.CompletedProcess[str]:
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    startupinfo = None
-    if os.name == "nt":
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = 0
-
-    return subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=7200,
-        check=False,
-        creationflags=creationflags,
-        startupinfo=startupinfo,
-        env={
-            **os.environ,
-            "PYTHONUTF8": "1",
-            "PYTHONIOENCODING": "utf-8",
-            "RICH_FORCE_TERMINAL": "0",
-            "NO_COLOR": "1",
-            "TERM": "dumb",
-        },
-    )
-
-
-def _babeldoc_python_commands() -> List[List[str]]:
-    commands: List[List[str]] = []
-    if os.name == "nt":
-        py_home = Path.home() / "AppData" / "Local" / "Programs" / "Python" / "Python312"
-        pythonw_path = py_home / "pythonw.exe"
-        python_path = py_home / "python.exe"
-        if pythonw_path.exists():
-            commands.append([str(pythonw_path), "-m", "babeldoc.main"])
-        if python_path.exists():
-            commands.append([str(python_path), "-m", "babeldoc.main"])
-        commands.append(["py", "-3.12", "-m", "babeldoc.main"])
-
-    if not is_frozen_runtime():
-        commands.append([sys.executable, "-m", "babeldoc.main"])
-    return commands
-
-
-def _pick_latest_file(candidates: List[Path]) -> Optional[Path]:
-    existing = [path for path in candidates if path.exists() and path.is_file()]
-    if not existing:
-        return None
-    return sorted(existing, key=lambda path: path.stat().st_mtime, reverse=True)[0]
+    outputs = {}
+    for kind in ("mono", "dual"):
+        candidates = sorted(output_dir.glob(f"*.{kind}.pdf"))
+        if len(candidates) != 1:
+            raise RuntimeError(f"BabelDOC did not produce exactly one {target_lang} {kind} PDF.")
+        outputs[kind] = candidates[0]
+    return outputs
 
 
 def run_babeldoc_translation(
@@ -618,147 +390,148 @@ def run_babeldoc_translation(
     pool_workers_value = resolve_babeldoc_pool_workers(qps_value)
 
     command_tail = [
-        "--files",
-        str(input_pdf),
+        "--files", str(input_pdf),
         "--openai",
-        "--openai-model",
-        model,
-        "--openai-base-url",
-        openai_base_url,
-        "--openai-api-key",
-        api_key,
-        "--lang-in",
-        source_lang,
-        "--lang-out",
-        target_lang,
-        "--output",
-        str(output_dir),
-        "--watermark-output-mode",
-        "no_watermark",
+        "--openai-model", model,
+        "--openai-base-url", openai_base_url,
+        "--openai-api-key", api_key,
+        "--lang-in", source_lang,
+        "--lang-out", target_lang,
+        "--output", str(output_dir),
+        "--working-dir", str(output_dir / "work"),
+        "--watermark-output-mode", "no_watermark",
         "--enhance-compatibility",
-        "--qps",
-        qps_value,
-        "--pool-max-workers",
-        pool_workers_value,
-        "--min-text-length",
-        "1",
+        "--ignore-cache",
+        "--qps", qps_value,
+        "--pool-max-workers", pool_workers_value,
+        "--min-text-length", "1",
     ]
-
     max_pages_per_part = resolve_babeldoc_max_pages_per_part(page_count)
     if max_pages_per_part:
         command_tail.extend(["--max-pages-per-part", max_pages_per_part])
-
     if should_skip_babeldoc_scanned_detection():
         command_tail.append("--skip-scanned-detection")
 
-    if is_frozen_runtime():
+    # This entry point runs in a dedicated process, so argv and logging are local.
+    from babeldoc.main import cli
+
+    sys.argv = ["babeldoc", *command_tail]
+    cli()
+    return _resolve_babeldoc_outputs(output_dir, target_lang)
+
+
+def translation_worker(connection) -> None:
+    """Wait for the parent to contain the process before starting any translation."""
+    if os.name != "nt":
+        os.setsid()
+    with connection:
+        upload_dir, source_lang, target_lang, engine, model_config, api_key = connection.recv()
+        upload_path = upload_dir / "input.pdf"
+        output_dir = upload_dir / "work"
+        output_dir.mkdir()
+        pending = upload_dir / "publish"
+        pending.mkdir()
+        endpoint = resolve_endpoint(model_config)
+        protocol = resolve_endpoint_protocol(endpoint)
+        allow_plain = _is_true_env("FASTREAD_ALLOW_PLAIN_FALLBACK", False)
+        result = None
         try:
-            return _run_babeldoc_in_process(command_tail, output_dir, target_lang)
-        except Exception:
-            command = [sys.executable, _FASTREAD_BABELDOC_RUNNER_FLAG, *command_tail]
-            try:
-                completed = _run_babeldoc_command(command)
-            except FileNotFoundError as exc:
-                raise RuntimeError(f"BabelDOC runner executable was not found: {exc}")
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("BabelDOC timed out after 7200 seconds.")
+            if _is_true_env("FASTREAD_ENABLE_BABELDOC", True) and protocol == "openai":
+                try:
+                    result = run_babeldoc_translation(
+                        input_pdf=upload_path, output_dir=output_dir,
+                        source_lang=source_lang, target_lang=target_lang,
+                        api_key=api_key, model=resolve_model(engine, model_config), endpoint=endpoint,
+                    )
+                except (Exception, SystemExit) as exc:
+                    if not allow_plain:
+                        raise RuntimeError(f"BabelDOC translation failed: {exc}") from exc
+            if result is None:
+                if protocol == "openai" and not allow_plain:
+                    raise RuntimeError("Plain-text fallback translation is disabled by configuration.")
+                result = asyncio.run(run_legacy_text_translation_async(
+                    upload_path=upload_path, output_dir=output_dir, source_lang=source_lang,
+                    target_lang=target_lang, engine=engine, model_config=model_config, api_key=api_key,
+                ))
+            for kind in ("mono", "dual"):
+                # Preserve the original PDF streams and the distinct BabelDOC outputs.
+                result[kind].replace(pending / f"{kind}_output.pdf")
+        except Exception as exc:
+            connection.send(str(exc).replace(api_key, "[redacted]")[:1500] or type(exc).__name__)
+        else:
+            connection.send(None)
 
-            stdout = (completed.stdout or "").strip()
-            stderr = (completed.stderr or "").strip()
-            if completed.returncode != 0:
-                detail = _extract_babeldoc_error(stdout, stderr)
-                raise RuntimeError(detail or f"BabelDOC exited with code {completed.returncode}")
 
-            try:
-                return _resolve_babeldoc_outputs(output_dir, target_lang)
-            except RuntimeError as exc:
-                detail = _extract_babeldoc_error(stdout, stderr)
-                if detail:
-                    raise RuntimeError(f"{exc} BabelDOC log: {detail}")
-                raise
+def create_windows_job(pid: int):
+    import win32api
+    import win32con
+    import win32job
 
-    last_error = "BabelDOC executable not found"
-    for base_cmd in _babeldoc_python_commands():
-        command = [*base_cmd, *command_tail]
+    job = win32job.CreateJobObject(None, "")
+    try:
+        limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
+        handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, pid)
         try:
-            completed = _run_babeldoc_command(command)
-        except FileNotFoundError:
-            continue
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("BabelDOC timed out after 7200 seconds.")
-
-        stdout = (completed.stdout or "").strip()
-        stderr = (completed.stderr or "").strip()
-        if completed.returncode != 0:
-            last_error = _extract_babeldoc_error(stdout, stderr) or f"BabelDOC exited with code {completed.returncode}"
-            continue
-
-        try:
-            return _resolve_babeldoc_outputs(output_dir, target_lang)
-        except RuntimeError as exc:
-            detail = _extract_babeldoc_error(stdout, stderr)
-            if detail:
-                last_error = f"{exc} BabelDOC log: {detail}"
-            else:
-                last_error = str(exc)
-            continue
-
-    raise RuntimeError(f"BabelDOC failed: {last_error}")
+            win32job.AssignProcessToJobObject(job, handle)
+        finally:
+            handle.Close()
+        return job
+    except BaseException:
+        job.Close()
+        raise
 
 
-def sanitize_pdf_for_zotero(source_path: Path, destination_path: Path) -> None:
-    source = Path(source_path)
-    destination = Path(destination_path)
-    if not source.exists():
-        raise RuntimeError(f"PDF output not found: {source}")
-
-    tmp_output = destination.with_suffix(f"{destination.suffix}.tmp")
-    if tmp_output.exists():
-        tmp_output.unlink()
-
+async def run_worker(parameters) -> None:
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    worker = ctx.Process(target=translation_worker, args=(child,))
+    job = None
     try:
-        fitz_module = importlib.import_module("fitz")
-        with fitz_module.open(str(source)) as pdf_doc:
-            pdf_doc.save(str(tmp_output), garbage=4, deflate=True, clean=True, incremental=False)
-        tmp_output.replace(destination)
-        return
-    except Exception:
-        if tmp_output.exists():
-            tmp_output.unlink()
+        worker.start()
+        child.close()
+        if os.name == "nt":
+            job = create_windows_job(worker.pid)
+        parent.send(parameters)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 7200
+        while worker.is_alive():
+            if loop.time() >= deadline:
+                raise TimeoutError
+            await asyncio.sleep(0.1)
+        if worker.exitcode != 0:
+            raise RuntimeError(f"Translation worker exited with code {worker.exitcode}.")
+        if not parent.poll():
+            raise RuntimeError("Translation worker did not return a result.")
+        error = parent.recv()
+        if error:
+            raise RuntimeError(error)
+    finally:
+        child.close()
+        parent.close()
+        if worker.pid is not None:
+            if job is not None:
+                import win32job
 
-    try:
-        same_file = source.resolve() == destination.resolve()
-    except Exception:
-        same_file = False
-
-    if same_file:
-        return
-    shutil.copy2(source, destination)
-
-
-def mirror_pdf_output(source_path: Path, destination_path: Path) -> None:
-    source = Path(source_path)
-    destination = Path(destination_path)
-
-    if not source.exists():
-        raise RuntimeError(f"PDF output not found: {source}")
-
-    try:
-        if source.resolve() == destination.resolve():
-            return
-    except Exception:
-        pass
-
-    if destination.exists():
-        destination.unlink()
-
-    try:
-        os.link(str(source), str(destination))
-        return
-    except OSError:
-        pass
-
-    shutil.copy2(source, destination)
+                try:
+                    win32job.TerminateJobObject(job, 1)
+                    while win32job.QueryInformationJobObject(job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]:
+                        await asyncio.sleep(0.05)
+                finally:
+                    job.Close()
+            elif worker.is_alive():
+                try:
+                    if os.name != "nt" and os.getpgid(worker.pid) == worker.pid:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    else:
+                        worker.kill()
+                except ProcessLookupError:
+                    pass
+            while worker.is_alive():
+                await asyncio.sleep(0.05)
+            worker.join()
+        worker.close()
 
 
 def _is_true_env(name: str, default: bool) -> bool:
@@ -1173,20 +946,25 @@ async def health() -> Dict[str, str]:
 async def backend_meta() -> Dict[str, Any]:
     return {
         "service": "fastread-server",
-        "apiVersion": "0.3.0",
+        "apiVersion": BACKEND_API_VERSION,
         "source": "frozen" if is_frozen_runtime() else "python",
         "capabilities": [
             "tasks",
             "provider_test",
             "anthropic_messages",
+            "task_subscription_cancellation",
         ],
         "supportsProviderTest": True,
     }
 
 
 @app.post("/shutdown")
-async def shutdown() -> Dict[str, str]:
-    os.kill(os.getpid(), signal.SIGTERM)
+async def shutdown(request: Request) -> Dict[str, str]:
+    local_server = getattr(request.app.state, "local_server", None)
+    if local_server is not None:
+        local_server.should_exit = True
+    else:
+        os.kill(os.getpid(), signal.SIGTERM)
     return {"status": "shutting_down"}
 
 
@@ -1235,11 +1013,35 @@ async def list_tasks(page: int = 1, pageSize: int = 20) -> Dict[str, Any]:
     start = max(0, (page - 1) * pageSize)
     end = start + max(1, pageSize)
     return {
-        "items": [item.model_dump() for item in items[start:end]],
+        "items": [task_response(item) for item in items[start:end]],
         "page": page,
         "pageSize": pageSize,
         "total": len(items),
     }
+
+
+def task_response(task: TaskInfo, subscribe: bool = False) -> dict[str, Any]:
+    response = task.model_dump()
+    if subscribe:
+        token = uuid.uuid4().hex
+        TASK_SUBSCRIBERS[task.id].add(token)
+        response["cancelToken"] = token
+    return response
+
+
+def forget_active_task(task: TaskInfo) -> None:
+    TASK_SUBSCRIBERS.pop(task.id, None)
+    if task.status != "completed" and TASK_KEY_CACHE.get(task.cacheKey) == task.id:
+        TASK_KEY_CACHE.pop(task.cacheKey, None)
+
+
+def remove_upload(task_id: str) -> None:
+    upload_dir = UPLOAD_DIR / task_id
+    try:
+        if upload_dir.exists():
+            shutil.rmtree(upload_dir)
+    except OSError:
+        logger.exception("Could not remove the upload directory for task %s", task_id)
 
 
 @app.post("/api/tasks")
@@ -1251,206 +1053,109 @@ async def create_task(
     source_lang: str = Form("en", alias="sourceLang"),
     target_lang: str = Form("zh", alias="targetLang"),
     engine: str = Form("openai", alias="engine"),
-    priority: str = Form("normal", alias="priority"),
     provider_config_id: Optional[str] = Form(None, alias="providerConfigId"),
     model_config_input: Optional[str] = Form(None, alias="modelConfig"),
 ) -> Dict[str, Any]:
     if task_type != "translation":
         raise HTTPException(status_code=400, detail="Only translation taskType is supported")
 
-    ensure_dirs()
-    task_id = str(uuid.uuid4())
-    task_upload_dir = UPLOAD_DIR / task_id
-    task_output_dir = OUTPUT_DIR / task_id
-    task_upload_dir.mkdir(parents=True, exist_ok=True)
-    task_output_dir.mkdir(parents=True, exist_ok=True)
-
-    original_name = document_name.strip() or file.filename or "document.pdf"
-    upload_path = task_upload_dir / "input.pdf"
-
-    with upload_path.open("wb") as f:
-        while True:
-            chunk = await file.read(1024 * 1024)
-            if not chunk:
-                break
-            _ = f.write(chunk)
-
     model_config = parse_model_config(model_config_input)
-    pdf_hash = compute_pdf_hash(upload_path)
-    cache_key = build_task_cache_key(
-        pdf_hash=pdf_hash,
-        source_lang=source_lang,
-        target_lang=target_lang,
-        engine=engine,
-        provider_config_id=provider_config_id,
-        model_config=model_config,
-    )
-    cached_task_id = TASK_KEY_CACHE.get(cache_key)
-    if cached_task_id:
-        cached_task = TASKS.get(cached_task_id)
-        if cached_task:
-            if cached_task.status in {"queued", "processing"}:
-                return {
-                    "id": cached_task.id,
-                    "status": cached_task.status,
-                    "monoOutputUrl": cached_task.monoOutputUrl,
-                    "dualOutputUrl": cached_task.dualOutputUrl,
-                    "monoOutputPath": cached_task.monoOutputPath,
-                    "dualOutputPath": cached_task.dualOutputPath,
-                }
-
-            if cached_task.status == "completed" and cached_task.monoOutputUrl:
-                mono_value = str(cached_task.monoOutputPath or "").strip()
-                dual_value = str(cached_task.dualOutputPath or "").strip()
-                if mono_value and dual_value:
-                    mono_path = Path(mono_value)
-                    dual_path = Path(dual_value)
-                    if mono_path.exists() and mono_path.is_file() and dual_path.exists() and dual_path.is_file():
-                        return {
-                            "id": cached_task.id,
-                            "status": "completed",
-                            "monoOutputUrl": cached_task.monoOutputUrl,
-                            "dualOutputUrl": cached_task.dualOutputUrl,
-                            "monoOutputPath": cached_task.monoOutputPath,
-                            "dualOutputPath": cached_task.dualOutputPath,
-                        }
-
-    now = utc_now_iso()
-    task = TaskInfo(
-        id=task_id,
-        status="queued",
-        created_at=now,
-        updated_at=now,
-        document_name=original_name,
-        cacheKey=cache_key,
-    )
-    TASKS[task_id] = task
-    TASK_KEY_CACHE[cache_key] = task_id
-
-    public_base_url = resolve_public_base_url(request)
     api_key = read_api_key(request, model_config)
     if not api_key:
-        task.status = "failed"
-        task.error = "Missing API key. Provide Authorization Bearer or X-API-Key."
-        task.updated_at = utc_now_iso()
-        return {"id": task_id, "status": task.status}
+        raise HTTPException(status_code=400, detail="Missing API key. Provide Authorization Bearer or X-API-Key.")
 
-    _ = asyncio.create_task(
-        run_translation_task(
-            task_id=task_id,
-            upload_path=upload_path,
-            output_dir=task_output_dir,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            engine=engine,
-            priority=priority,
-            provider_config_id=provider_config_id,
-            model_config=model_config,
-            api_key=api_key,
-            public_base_url=public_base_url,
-        )
-    )
-
-    return {"id": task_id, "status": task.status}
-
-
-async def run_translation_task(
-    task_id: str,
-    upload_path: Path,
-    output_dir: Path,
-    source_lang: str,
-    target_lang: str,
-    engine: str,
-    priority: str,
-    provider_config_id: Optional[str],
-    model_config: Dict[str, Any],
-    api_key: str,
-    public_base_url: str,
-) -> None:
-    _ = priority
-    _ = provider_config_id
-
-    task = TASKS.get(task_id)
-    if not task:
-        return
-
+    ensure_dirs()
+    digest = hashlib.sha256()
+    temporary_path = None
     try:
-        task.status = "processing"
-        task.updated_at = utc_now_iso()
+        with tempfile.NamedTemporaryFile(dir=UPLOAD_DIR, prefix="upload-", suffix=".tmp", delete=False) as incoming:
+            temporary_path = Path(incoming.name)
+            while chunk := await file.read(1024 * 1024):
+                digest.update(chunk)
+                incoming.write(chunk)
 
-        endpoint = resolve_endpoint(model_config)
-        endpoint_protocol = resolve_endpoint_protocol(endpoint)
-        model = resolve_model(engine, model_config)
-        allow_plain_fallback = _is_true_env("FASTREAD_ALLOW_PLAIN_FALLBACK", False)
-        enable_babeldoc = _is_true_env("FASTREAD_ENABLE_BABELDOC", True) and endpoint_protocol == "openai"
-        dual_path = output_dir / "dual_output.pdf"
-        mono_path = output_dir / "mono_output.pdf"
-        preferred_mono: Optional[Path] = None
+        cache_key = build_task_cache_key(
+            digest.hexdigest(), source_lang, target_lang, engine, provider_config_id, model_config, api_key,
+        )
+        # No await between this lookup and registering a new task. Concurrent uploads
+        # can hash independently, but only the first request starts a translation.
+        cached = TASKS.get(TASK_KEY_CACHE.get(cache_key))
+        if cached is not None:
+            if cached.status in {"queued", "processing"}:
+                return task_response(cached, subscribe=True)
+            if (cached.status == "completed" and Path(cached.monoOutputPath).is_file()
+                    and Path(cached.dualOutputPath).is_file()):
+                return task_response(cached)
 
-        if enable_babeldoc:
-            try:
-                if task.status == "cancelled":
-                    return
-                babeldoc_result = await run_blocking_in_thread(
-                    run_babeldoc_translation,
-                    input_pdf=upload_path,
-                    output_dir=output_dir,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    api_key=api_key,
-                    model=model,
-                    endpoint=endpoint,
-                )
-                preferred_mono = babeldoc_result["mono"]
-            except Exception as babeldoc_error:
-                if not allow_plain_fallback:
-                    raise RuntimeError(f"BabelDOC translation failed: {babeldoc_error}")
-
-        if task.status == "cancelled":
-            return
-
-        if preferred_mono is None:
-            if endpoint_protocol == "openai" and not allow_plain_fallback:
-                raise RuntimeError("Plain-text fallback translation is disabled by configuration.")
-
-            legacy_result = await run_legacy_text_translation_async(
-                upload_path=upload_path,
-                output_dir=output_dir,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                engine=engine,
-                model_config=model_config,
-                api_key=api_key,
+        task_id = str(uuid.uuid4())
+        upload_dir = UPLOAD_DIR / task_id
+        upload_dir.mkdir()
+        try:
+            temporary_path.replace(upload_dir / "input.pdf")
+            now = utc_now_iso()
+            task = TaskInfo(
+                id=task_id, status="queued", created_at=now, updated_at=now,
+                document_name=document_name.strip() or file.filename or "document.pdf", cacheKey=cache_key,
             )
-            preferred_mono = legacy_result.get("mono") or legacy_result.get("dual")
-            if not preferred_mono:
-                raise RuntimeError("Legacy translation failed: missing output PDF path")
+            TASKS[task_id] = task
+            TASK_KEY_CACHE[cache_key] = task_id
+            TASK_SUBSCRIBERS[task_id] = set()
+            parameters = (upload_dir, source_lang, target_lang, engine, model_config, api_key)
+            runner = asyncio.create_task(run_translation_task(
+                task, parameters, resolve_public_base_url(request), request.app.state.translation_slots,
+            ))
+            TASK_RUNNERS[task_id] = runner
+            runner.add_done_callback(lambda _: TASK_RUNNERS.pop(task_id, None))
+            return task_response(task, subscribe=True)
+        except BaseException:
+            remove_upload(task_id)
+            raise
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
-        if task.status == "cancelled":
-            return
 
-        sanitize_pdf_for_zotero(preferred_mono, mono_path)
-        mirror_pdf_output(mono_path, dual_path)
-
-        if task.status == "cancelled":
-            return
-
-        base_url = trim_trailing_slash(public_base_url) or "http://127.0.0.1:8000"
-        task.dualOutputUrl = f"{base_url}/files/{task_id}/dual_output.pdf"
-        task.monoOutputUrl = f"{base_url}/files/{task_id}/mono_output.pdf"
-        task.dualOutputPath = str(dual_path)
-        task.monoOutputPath = str(mono_path)
-        task.status = "completed"
-        task.updated_at = utc_now_iso()
-    except Exception as exc:  # noqa: BLE001
-        if task.status == "cancelled":
-            return
+async def run_translation_task(task: TaskInfo, parameters, base_url: str, slots: asyncio.Semaphore) -> None:
+    try:
+        async with slots:
+            task.status = "processing"
+            task.updated_at = utc_now_iso()
+            await run_worker(parameters)
+            output_dir = OUTPUT_DIR / task.id
+            (UPLOAD_DIR / task.id / "publish").replace(output_dir)
+            task.dualOutputUrl = f"{base_url}/files/{task.id}/dual_output.pdf"
+            task.monoOutputUrl = f"{base_url}/files/{task.id}/mono_output.pdf"
+            task.dualOutputPath = str(output_dir / "dual_output.pdf")
+            task.monoOutputPath = str(output_dir / "mono_output.pdf")
+            task.status = "completed"
+    except asyncio.CancelledError:
+        task.status = "cancelled"
+        task.error = "Cancelled by client or server shutdown"
+    except TimeoutError:
         task.status = "failed"
-        task.error = str(exc)
+        task.error = "Translation worker timed out after 7200 seconds."
+    except Exception as exc:
+        task.status = "failed"
+        task.error = str(exc) or type(exc).__name__
+    finally:
+        forget_active_task(task)
+        remove_upload(task.id)
         task.updated_at = utc_now_iso()
-        cache_key = str(task.cacheKey or "").strip()
-        if cache_key and TASK_KEY_CACHE.get(cache_key) == task_id:
-            TASK_KEY_CACHE.pop(cache_key, None)
+
+
+def stop_task(task: TaskInfo) -> None:
+    if task.status == "queued":
+        # The coroutine may not have entered its try/finally yet.
+        task.status = "cancelled"
+        task.error = "Cancelled before translation started"
+        task.updated_at = utc_now_iso()
+        TASK_RUNNERS[task.id].cancel()
+        forget_active_task(task)
+        remove_upload(task.id)
+    elif task.status == "processing":
+        task.status = "cancelling"
+        forget_active_task(task)
+        TASK_RUNNERS[task.id].cancel()
 
 
 @app.get("/api/tasks/{task_id}")
@@ -1458,25 +1163,29 @@ async def get_task(task_id: str) -> Dict[str, Any]:
     task = TASKS.get(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    return task.model_dump()
+    return task_response(task)
 
 
 @app.delete("/api/tasks/{task_id}")
-async def cancel_task(task_id: str) -> Dict[str, Any]:
+async def cancel_task(task_id: str, cancel_token: str = Header("", alias="X-FastRead-Cancel-Token")) -> Dict[str, Any]:
     task = TASKS.get(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    if task.status not in {"completed", "failed", "cancelled", "canceled"}:
-        task.status = "cancelled"
-        task.error = "Cancelled by client"
-        task.updated_at = utc_now_iso()
+    if task.status in {"queued", "processing"}:
+        subscribers = TASK_SUBSCRIBERS[task.id]
+        if cancel_token not in subscribers:
+            raise HTTPException(status_code=409, detail="An active submission cancellation token is required.")
+        subscribers.remove(cancel_token)
+        if subscribers:
+            return {**task_response(task), "cancellation": "detached"}
+        stop_task(task)
 
-    cache_key = str(task.cacheKey or "").strip()
-    if cache_key and TASK_KEY_CACHE.get(cache_key) == task_id:
-        TASK_KEY_CACHE.pop(cache_key, None)
-
-    return task.model_dump()
+    runner = TASK_RUNNERS.get(task_id)
+    if runner is not None and task.status in {"cancelling", "cancelled"}:
+        await asyncio.gather(asyncio.shield(runner), return_exceptions=True)
+    outcome = "stopped" if task.status == "cancelled" else "finished"
+    return {**task_response(task), "cancellation": outcome}
 
 
 @app.api_route("/files/{task_id}/{filename}", methods=["GET", "HEAD"])
@@ -1500,40 +1209,22 @@ async def get_output_file(task_id: str, filename: str) -> FileResponse:
 
 
 if __name__ == "__main__":
-    _startup_log(f"main entered frozen={bool(getattr(sys, 'frozen', False))} argv={sys.argv!r}")
-    try:
-        import multiprocessing as mp
+    mp.freeze_support()
 
-        mp.freeze_support()
-        _startup_log("multiprocessing freeze_support complete")
-    except Exception as exc:  # noqa: BLE001
-        _startup_log(f"multiprocessing freeze_support failed: {exc!r}")
-
-    if _FASTREAD_BABELDOC_RUNNER_FLAG in sys.argv:
-        _startup_log("babeldoc runner mode begin")
-        babeldoc_args = [arg for arg in sys.argv[1:] if arg != _FASTREAD_BABELDOC_RUNNER_FLAG]
-        sys.argv = ["babeldoc", *babeldoc_args]
+    # Keep the upstream CLI accessible inside the frozen executable for verification
+    # and its asset warmup / offline asset commands. The windowed build can log to a file.
+    if len(sys.argv) > 1 and sys.argv[1] == "--fastread-babeldoc":
+        if target := os.environ.get("FASTREAD_BABELDOC_LOG"):
+            sys.stdout = sys.stderr = open(target, "w", encoding="utf-8", buffering=1)
         try:
-            try:
-                if sys.platform in {"darwin", "win32"}:
-                    mp.set_start_method("spawn")
-                else:
-                    mp.set_start_method("forkserver")
-            except RuntimeError:
-                pass
+            from babeldoc.main import cli
 
-            babeldoc_main = importlib.import_module("babeldoc.main")
-            original_progress_handler = _patch_babeldoc_progress_for_headless(babeldoc_main)
-            try:
-                babeldoc_main.cli()
-            finally:
-                _safe_restore_babeldoc_progress_handler(babeldoc_main, original_progress_handler)
-            raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            _safe_write_stderr(f"BabelDOC runner failed: {exc}")
+            sys.argv = ["babeldoc", *sys.argv[2:]]
+            cli()
+        except Exception:
+            traceback.print_exc()
             raise SystemExit(1)
+        raise SystemExit(0)
 
     import uvicorn
     _startup_log("uvicorn import complete")
@@ -1561,4 +1252,6 @@ if __name__ == "__main__":
 
     selected_port = pick_bind_port()
     _startup_log(f"starting uvicorn port={selected_port}")
-    uvicorn.run(app, host="127.0.0.1", port=selected_port, reload=False)
+    local_server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=selected_port))
+    app.state.local_server = local_server
+    local_server.run()

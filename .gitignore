@@ -6,6 +6,12 @@ __pycache__/
 data/outputs/
 data/uploads/
 .build-python-work/
+.fastread-build/
+data/*.log
+data/*.log.*
+.env
+.env.*
+!.env.example
 fastRead-Python.xpi
 Zotero-DeepRead.xpi
 bin/fastread-server.exe
