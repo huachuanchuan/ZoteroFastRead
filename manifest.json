@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "fastRead",
-  "version": "0.4.3",
-  "description": "Moonlight-style split-view PDF translation with coordinate-mapped hover highlights for Zotero 7–10.",
+  "version": "0.5.6",
+  "description": "Layout-preserving PDF translation and synchronized paragraph reading with local OCR.",
   "icons": {
     "32": "bg.svg",
     "48": "bg.svg",
@@ -11,7 +11,7 @@
   "applications": {
     "zotero": {
       "id": "fastread@example.com",
-      "update_url": "https://example.com/fastread/updates.json",
+      "update_url": "https://raw.githubusercontent.com/huachuanchuan/ZoteroFastRead/main/updates.json",
       "strict_min_version": "7.0",
       "strict_max_version": "10.0.*"
     }

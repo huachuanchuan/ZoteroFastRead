@@ -1,5 +1,5 @@
 (function() {
-  const FASTREAD_READER_SCRIPT_VERSION = "0.2.14-stable-anchor-cancel-20260529";
+  const FASTREAD_READER_SCRIPT_VERSION = "0.5.6";
   const FASTREAD_DEBUG_PREFIX = `[fastRead][reader ${FASTREAD_READER_SCRIPT_VERSION}]`;
 
   function fastReadLog(message, level = "debug") {
@@ -206,6 +206,7 @@
     if (!session || session.destroyed) {
       return;
     }
+    session.clearParagraphs?.();
     cancelActiveTranslation(session, false);
     session.destroyed = true;
     session.translatedLoadToken = Number(session.translatedLoadToken || 0) + 1;
@@ -222,6 +223,11 @@
     session.translatedReaderWindow = null;
     session.translatedAttachmentItem = null;
     session.translatedAttachmentPath = "";
+
+    _sessions.delete(session);
+    _sessionsByReader.delete(session.reader);
+    // Zotero may already have discarded the reader iframe before add-on shutdown.
+    if (session.doc && Components.utils.isDeadWrapper(session.doc)) return;
 
     if (session.splitRoot && session.leftPane && session.splitRoot.parentElement) {
       const parent = session.splitRoot.parentElement;
@@ -242,9 +248,6 @@
     if (readerWindow?.wrappedJSObject && readerWindow.wrappedJSObject.toggleFastRead === session.windowToggleHandler) {
       delete readerWindow.wrappedJSObject.toggleFastRead;
     }
-
-    _sessions.delete(session);
-    _sessionsByReader.delete(session.reader);
   }
 
   function ensureSplitLayout(doc) {
@@ -4331,6 +4334,7 @@
   }
 
   function disableFastReadMode(session) {
+    session.clearParagraphs?.();
     cancelActiveTranslation(session);
     clearHighlight(session);
     detachSync(session);
@@ -4453,6 +4457,333 @@
     return true;
   }
 
+  async function openReading(reader, doc, { rows, path, index = 0 }) {
+    ensureReader(reader, doc);
+    const session = _sessionsByReader.get(reader);
+    if (session.splitRoot) disableFastReadMode(session);
+    const layout = await ensureSplitLayoutWithRetry(session);
+    if (!layout || session.destroyed) throw new Error("未能定位 PDF 阅读区域。");
+    Object.assign(session, layout, { leftPDFDoc: layout.pdfDoc || doc, fastReadEnabled: true });
+    const { panel, splitRoot } = layout;
+    if (rows) {
+      panel.replaceChildren();
+    }
+    else {
+      session.bodyNode = panel.querySelector(`#${BODY_ID}`);
+      session.statusNode = panel.querySelector(`#${STATUS_ID}`);
+      wirePanel(session);
+      panel.querySelector(`#${TOGGLE_ORIGINAL_BUTTON_ID}`)?.remove();
+      session.translatedAttachmentPath = path;
+      await loadTranslatedPDF(session, toFileURI(path));
+    }
+    const bar = doc.createElement("div");
+    bar.className = "fr-reading-bar";
+    bar.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;padding:7px 12px;align-items:center;background:#f6f8fc;color:#234;border-bottom:1px solid #dfe6ef;flex:none";
+    panel.prepend(bar);
+    function button(label, action) {
+      const b = doc.createElement("button");
+      b.textContent = label;
+      b.style.cssText = "font:13px system-ui;color:#304785;background:transparent;border:0;padding:4px;cursor:pointer";
+      b.addEventListener("click", action);
+      bar.appendChild(b);
+      return b;
+    }
+    button("原文", () => disableFastReadMode(session));
+    function showOnlyTranslation(hidden) {
+      session.originalHidden = hidden;
+      splitRoot.classList.toggle("zdr-original-hidden", hidden);
+      if (!rows) {
+        if (hidden) detachSync(session);
+        else setupSync(session);
+      }
+    }
+    button("双栏对照", () => showOnlyTranslation(false));
+    button("仅译文", () => showOnlyTranslation(true));
+    if (!rows) return;
+
+    // Reparenting a viewer iframe can replace its document and scroll container.
+    let pdf, left;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (session.destroyed || panel !== session.panel) return;
+      pdf = resolvePDFDocFromLeftPane(layout.leftPane, doc);
+      left = getScrollableRoot(pdf, layout.leftPane);
+      if (hasPDFPages(pdf) && left?.clientHeight) break;
+      await delay(100);
+    }
+    if (!hasPDFPages(pdf)) {
+      disableFastReadMode(session);
+      throw new Error("原文页面加载失败，请重新打开 PDF。");
+    }
+    session.leftPDFDoc = pdf;
+    const right = doc.createElement("div");
+    right.className = "fr-paragraphs";
+    right.style.cssText = "overflow:auto;flex:1;padding:16px 5% 35vh;font:16px/1.85 system-ui;overflow-wrap:anywhere;color:#243047;background:#fff";
+    panel.appendChild(right);
+    let size = 16, sync = true, showSource = false;
+    const changeSize = n => {
+      size = Math.max(12, Math.min(30, size + n));
+      right.style.fontSize = `${size}px`;
+    };
+    button("A−", () => changeSize(-1));
+    button("A+", () => changeSize(1));
+    const toggle = button("同步开", () => {
+      sync = !sync;
+      toggle.textContent = sync ? "同步开" : "同步关";
+    });
+    const bilingual = button("显示原段", () => {
+      showSource = !showSource;
+      bilingual.textContent = showSource ? "隐藏原段" : "显示原段";
+      for (const source of right.querySelectorAll(".fr-source")) source.hidden = !showSource;
+    });
+
+    const mark = pdf.createElement("div");
+    mark.className = "fr-source-highlight";
+    const pageRows = new Map();
+    let current, timer;
+    const adjusted = new Map();
+    function focus(i, move = "") {
+      const row = rows[i];
+      if (!row) return;
+      if (current !== undefined) cards[current].style.background = "transparent";
+      cards[i].style.background = "#dcf7ef";
+      current = i;
+      const page = getPDFPageElement(pdf, row.page);
+      const [x, y, x2, y2] = row.rect;
+      if (page) {
+        mark.style.cssText = `position:absolute;pointer-events:none;z-index:6;background:rgba(38,199,156,.22);outline:1px solid #37bb96;left:${x*100}%;top:${y*100}%;width:${(x2-x)*100}%;height:${(y2-y)*100}%`;
+        if (mark.parentNode !== page) page.appendChild(mark);
+      }
+      if (!move) return;
+      clearTimeout(timer);
+      if ((move === "left" || move === "both") && page) {
+        left.scrollTop += mark.getBoundingClientRect().top - left.getBoundingClientRect().top - left.clientHeight * .22;
+        adjusted.set(left, left.scrollTop);
+      }
+      if (move !== "left") {
+        right.scrollTop += cards[i].getBoundingClientRect().top - right.getBoundingClientRect().top - right.clientHeight * .22;
+        adjusted.set(right, right.scrollTop);
+      }
+    }
+
+    function appendText(node, text, row) {
+      let offset = 0;
+      for (const match of text.matchAll(/\[\[FR(\d+)\]\]/g)) {
+        const math = row.inline?.[match[1]];
+        if (!math) continue;
+        node.appendChild(doc.createTextNode(text.slice(offset, match.index)));
+        const token = doc.createElement("span");
+        token.style.cssText = "white-space:nowrap;font-family:'Cambria Math',serif";
+        token.textContent = math.base;
+        const script = doc.createElement(math.sub ? "sub" : "sup");
+        script.style.cssText = "font-size:.75em;line-height:0;vertical-align:" + (math.sub ? "sub" : "super");
+        script.textContent = math.sub || math.sup;
+        token.appendChild(script);
+        node.appendChild(token);
+        offset = match.index + match[0].length;
+      }
+      node.appendChild(doc.createTextNode(text.slice(offset)));
+    }
+
+    function renderText(node, text, row) {
+      if (row.style !== "list") return appendText(node, text, row);
+      for (const line of text.split("\n")) {
+        if (!line) continue;
+        const part = doc.createElement("span");
+        const marker = line.match(/^(?:[•●▪◦‣]|[-*](?=\s)|\d{1,2}[.)、]|[（(](?:\d{1,2}|[a-z])[）)])/i);
+        if (marker) {
+          part.className = "fr-list-item";
+          part.style.cssText = "display:flex;align-items:baseline;gap:.55em;text-indent:0;margin:.2em 0";
+          const label = doc.createElement("span");
+          label.style.flex = "none";
+          label.textContent = marker[0];
+          const content = doc.createElement("span");
+          appendText(content, line.slice(marker[0].length).trimStart(), row);
+          part.append(label, content);
+        }
+        else {
+          part.style.cssText = "display:block;text-indent:2em;margin:.65em 0";
+          appendText(part, line, row);
+        }
+        node.appendChild(part);
+      }
+    }
+
+    function renderVisual(card, row) {
+      const img = doc.createElement("img");
+      img.alt = { table: "原文表格", figure: "原文插图", formula: "原文公式" }[row.kind];
+      img.style.cssText = "display:block;max-width:100%;height:auto;margin:auto";
+      img.style.width = Math.min(100, Math.round((row.rect[2] - row.rect[0]) * 235)) + "%";
+      img.src = "data:image/png;base64," + row.png;
+      card.className = "fr-" + row.kind;
+      card.style.cssText += ";padding:5px;overflow:auto";
+      card.appendChild(img);
+      if (row.kind !== "table" || !Array.isArray(row.cells)) return;
+      const table = doc.createElement("table");
+      table.style.cssText = "width:100%;border-collapse:collapse;border-block:1.5px solid #445366;font:inherit;font-size:.94em;font-variant-numeric:tabular-nums";
+      row.cells.forEach((cells, n) => {
+        const tr = doc.createElement("tr");
+        if (!n) tr.style.borderBottom = "1px solid #75859d";
+        for (const text of cells) {
+          const cell = doc.createElement(n ? "td" : "th");
+          cell.style.cssText = "padding:3px 8px;text-align:left;white-space:nowrap";
+          cell.textContent = text;
+          tr.appendChild(cell);
+        }
+        table.appendChild(tr);
+      });
+      img.style.display = "none";
+      const swap = doc.createElement("button");
+      swap.style.cssText = "border:0;background:transparent;color:#304785;font:12px system-ui;padding:5px;cursor:pointer";
+      swap.textContent = "查看原表";
+      swap.addEventListener("click", e => {
+        e.stopPropagation();
+        table.hidden = !table.hidden;
+        img.style.display = table.hidden ? "block" : "none";
+        swap.textContent = table.hidden ? "查看表格" : "查看原表";
+      });
+      card.append(table, swap);
+    }
+
+    const cards = [];
+    const paragraphStyles = {
+      title: "font-size:1.25em;font-weight:700;text-align:center;line-height:1.5;text-wrap:balance;margin:.4em 0 .65em",
+      author: "font-size:.88em;text-align:center;color:#52677b;margin:0 0 .25em",
+      heading: "font-size:1.08em;font-weight:650;margin:1.1em 0 .4em",
+      body: "text-indent:2em",
+      caption: "font-size:.94em;text-align:center",
+      note: "font-size:.88em;color:#52677b"
+    };
+    rows.forEach((row, i) => {
+      if (!pageRows.has(row.page)) pageRows.set(row.page, []);
+      pageRows.get(row.page).push(i);
+      const { paragraph } = row;
+      let group = cards[paragraph.index]?.parentNode;
+      if (!group) {
+        group = doc.createElement("div");
+        group.className = "fr-paragraph-" + row.style;
+        group.style.cssText = "margin:0 0 .85em;white-space:pre-wrap;" + (paragraphStyles[row.style] || "");
+        group.hidden = row.auxiliary;
+        if (!row.kind) {
+          const source = doc.createElement("div");
+          source.className = "fr-source";
+          source.hidden = true;
+          source.style.cssText = "color:#576b7d;font-size:.9em;margin-bottom:6px;cursor:pointer";
+          source.addEventListener("click", () => focus(i, "left"));
+          group.appendChild(source);
+        }
+        right.appendChild(group);
+      }
+      const card = doc.createElement(row.kind || row.style === "list" ? "div" : "span");
+      card.style.cssText = "cursor:pointer;border-radius:3px";
+      card.tabIndex = 0;
+      card.setAttribute("role", "button");
+      if (row.kind) {
+        renderVisual(card, row);
+      }
+      else {
+        const source = group.querySelector(".fr-source");
+        renderText(source, row.source, row);
+        renderText(card, row.translation, row);
+        if (row.mathWarning) {
+          const warning = doc.createElement("small");
+          warning.style.color = "#925500";
+          warning.textContent = " 〔行内公式未完整保留，请核对原文〕";
+          card.appendChild(warning);
+        }
+      }
+      card.addEventListener("mousemove", () => { if (i !== current) focus(i); });
+      card.addEventListener("click", () => focus(i, "left"));
+      card.addEventListener("keydown", e => { if (e.key === "Enter") focus(i, "left"); });
+      group.appendChild(card);
+      cards.push(card);
+    });
+    if (rows.some(row => row.auxiliary)) {
+      let showNotes = false;
+      const notes = button("显示页注", () => {
+        showNotes = !showNotes;
+        notes.textContent = showNotes ? "隐藏页注" : "显示页注";
+        rows.forEach((row, i) => { if (row.auxiliary) cards[i].parentNode.hidden = !showNotes; });
+        if (cards[current]?.parentNode.hidden) {
+          const first = pageRows.get(rows[current].page).find(i => !cards[i].parentNode.hidden);
+          focus(first, "right");
+        }
+      });
+    }
+    function point(event) {
+      const page = event.target.closest?.(".page");
+      if (!page) return;
+      const box = page.getBoundingClientRect();
+      const x = (event.clientX - box.left) / box.width;
+      const y = (event.clientY - box.top) / box.height;
+      const i = pageRows.get(getPageNumberFromElement(page))?.find(n => {
+        if (cards[n].parentNode.hidden) return false;
+        const r = rows[n].rect;
+        return x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3];
+      });
+      if (i !== undefined && (i !== current || event.type === "click")) {
+        focus(i, event.type === "click" ? "right" : "");
+      }
+    }
+    function scroll(fromLeft) {
+      const root = fromLeft ? left : right;
+      const target = adjusted.get(root);
+      adjusted.delete(root);
+      if (!sync || Math.abs(target - root.scrollTop) < 1 || splitRoot.classList.contains("zdr-original-hidden")) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!sync) return;
+        if (root.scrollTop <= 1) {
+          focus(0, fromLeft ? "right" : "left");
+          return;
+        }
+        const top = root.getBoundingClientRect().top + root.clientHeight * .22;
+        let nearest, distance = Infinity;
+        function consider(i, y) {
+          if (Math.abs(y - top) < distance) {
+            nearest = i;
+            distance = Math.abs(y - top);
+          }
+        }
+        if (fromLeft) {
+          for (const page of getPDFPageElements(pdf)) {
+            const rect = page.getBoundingClientRect();
+            if (rect.bottom < top - distance || rect.top > top + distance) continue;
+            const number = getPageNumberFromElement(page);
+            // Both columns share the same vertical positions. Keep the selected
+            // column until a click, hover or translation scroll switches it.
+            const column = rows[current]?.page === number ? rows[current].column || 1 : 1;
+            for (const i of pageRows.get(number) || []) {
+              if (cards[i].parentNode.hidden || (rows[i].column && rows[i].column !== column)) continue;
+              consider(i, rect.top + rows[i].rect[1] * rect.height);
+            }
+          }
+        }
+        else {
+          cards.forEach((card, i) => {
+            if (!card.parentNode.hidden) consider(i, card.getBoundingClientRect().top);
+          });
+        }
+        focus(nearest, fromLeft ? "right" : "left");
+      }, 120);
+    }
+    left.addEventListener("mousemove", point, true);
+    left.addEventListener("click", point, true);
+    const onLeft = () => scroll(true);
+    const onRight = () => scroll(false);
+    left.addEventListener("scroll", onLeft);
+    right.addEventListener("scroll", onRight);
+    session.clearParagraphs = () => {
+      clearTimeout(timer);
+      mark.remove();
+      left.removeEventListener("mousemove", point, true);
+      left.removeEventListener("click", point, true);
+      left.removeEventListener("scroll", onLeft);
+      right.removeEventListener("scroll", onRight);
+      session.clearParagraphs = null;
+    };
+    focus(index, "both");
+  }
+
   function launchSplitView(reader, doc, options = {}) {
     if (!reader || !doc) {
       return false;
@@ -4468,6 +4799,7 @@
       session.sidebarWorkflowStarted = false;
     }
 
+    if (session.clearParagraphs) disableFastReadMode(session);
     toggleFastReadMode(session, true).catch((error) => {
       if (isCancellationLikeError(session, error)) {
         showReaderAlert("翻译服务已取消");
@@ -4599,6 +4931,8 @@
     teardownAll,
     toggleFastReadForWindow,
     mountSidebarPanel,
+    findExistingTranslatedPdfPath,
+    openReading,
     launchSplitView
   };
 

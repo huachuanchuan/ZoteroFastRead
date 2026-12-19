@@ -1,10 +1,13 @@
-const { existsSync, rmSync } = require("node:fs");
-const { join } = require("node:path");
+const { existsSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { dirname, join } = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const root = __dirname;
-const output = "Zotero-DeepRead.xpi";
-const files = ["manifest.json", "bootstrap.js", "reader-script.js", "server.py", "bg.svg"];
+const lite = process.argv[2] === "--lite";
+const output = lite ? (process.env.FASTREAD_XPI_OUTPUT || `fastRead-${require("./manifest.json").version}-Windows-Lite.xpi`) : "Zotero-DeepRead.xpi";
+const files = ["manifest.json", "bootstrap.js", "reader-script.js", "sidebar.js", "server.py", "bg.svg",
+  "locale/en-US/fastread.ftl", "locale/zh-CN/fastread.ftl"];
+if (lite) files.push("requirements-win.lock");
 
 for (const file of files) {
   if (!existsSync(join(root, file))) {
@@ -41,11 +44,17 @@ if (!python) {
 }
 
 const zipScript = [
-  "import pathlib, sys, zipfile",
+  "import json, pathlib, sys, zipfile",
   "out = pathlib.Path(sys.argv[1])",
   "members = sys.argv[2:]",
   "with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED) as zf:",
   "    for member in members:",
+  "        if member == 'manifest.json' and 'requirements-win.lock' in members:",
+  "            manifest = json.loads(pathlib.Path(member).read_text(encoding='utf8'))",
+  "            target = manifest['applications']['zotero']",
+  "            target['update_url'] = target['update_url'].replace('/updates.json', '/updates-lite.json')",
+  "            zf.writestr(member, json.dumps(manifest))",
+  "            continue",
   "        zf.write(member, arcname=member.replace('\\\\', '/'))",
 ].join("\n");
 
@@ -90,4 +99,15 @@ for (const file of files) {
   }
 }
 
+if (lite) {
+  // Embed the locked wheels so setup can run independently of the XPI's location.
+  const wheels = readFileSync(join(root, "requirements-win.lock"), "utf8").split(/\r?\n/)
+    .filter(line => line && !line.startsWith("#") && !/^(altgraph|pefile|pyinstaller|pyinstaller-hooks-contrib|pywin32-ctypes)==/.test(line));
+  if (!wheels.length || wheels.some(line => !/^[\w.-]+==[\w.+-]+ --hash=sha256:[a-f0-9]{64}$/.test(line))) {
+    throw new Error("Unexpected Windows lock format");
+  }
+  const setup = readFileSync(join(root, "setup-lite.cmd.in"), "utf8")
+    .replace("@WHEELS@", wheels.map(line => "echo " + line).join("\n")).replace(/\r?\n/g, "\r\n");
+  writeFileSync(join(dirname(output), "setup-lite.cmd"), setup);
+}
 console.log(`Built ${output} with ${files.length} entries.`);

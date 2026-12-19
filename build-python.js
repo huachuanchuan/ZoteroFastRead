@@ -7,7 +7,8 @@ const root = __dirname;
 const windows = process.platform === "win32";
 const backendOnly = process.argv[2] === "--backend-only";
 const output = resolve(root, process.env.FASTREAD_XPI_OUTPUT || "fastRead-Python.xpi");
-const baseFiles = ["manifest.json", "bootstrap.js", "reader-script.js", "server.py", "bg.svg"];
+const baseFiles = ["manifest.json", "bootstrap.js", "reader-script.js", "sidebar.js", "server.py", "bg.svg",
+  "locale/en-US/fastread.ftl", "locale/zh-CN/fastread.ftl"];
 const windowsEntry = "bin/fastread-server.exe";
 const babeldocFlag = "--fastread-babeldoc";
 
@@ -41,6 +42,32 @@ function resolvePython() {
     : "Python 3 is required to create the XPI.");
 }
 
+function ocrAssets(python) {
+  const directory = join(root, ".fastread-build", "tessdata");
+  mkdirSync(directory, { recursive: true });
+  const hashes = {
+    "eng.traineddata": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2",
+    "chi_sim.traineddata": "a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730",
+    LICENSE: "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  };
+  return Object.entries(hashes).flatMap(([name, digest]) => {
+    const file = join(directory, name);
+    if (!existsSync(file)) {
+      run(python, ["-I", "-c", [
+        "import requests, sys, pathlib, hashlib",
+        "r = requests.get('https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/' + sys.argv[1], timeout=90)",
+        "r.raise_for_status()",
+        "if hashlib.sha256(r.content).hexdigest() != sys.argv[3]: raise ValueError('OCR asset digest mismatch')",
+        "pathlib.Path(sys.argv[2]).write_bytes(r.content)",
+      ].join("\n"), name, file, digest]);
+    }
+    if (require("node:crypto").createHash("sha256").update(readFileSync(file)).digest("hex") !== digest) {
+      throw new Error(`Invalid OCR resource: ${file}`);
+    }
+    return ["--add-data", `${file}:tessdata`];
+  });
+}
+
 function buildWindowsBackend(python, work) {
   const venv = join(work, "venv");
   run(python[0], [...python.slice(1), "-I", "-m", "venv", venv]);
@@ -60,6 +87,7 @@ function buildWindowsBackend(python, work) {
     "-I", "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--noconsole",
     "--name", "fastread-server", "--specpath", work, "--distpath", dist, "--workpath", join(work, "pyinstaller"),
     "--collect-all", "babeldoc", "--copy-metadata", "babeldoc",
+    ...ocrAssets(isolatedPython),
     // Delvewheel stores these DLLs beside the package that loads them.
     "--add-binary", `${join(sitePackages, "hyperscan.libs", "*.dll")}:hyperscan.libs`,
     "--add-binary", `${join(sitePackages, "onnx.libs", "*.dll")}:onnx.libs`,

@@ -55,6 +55,121 @@ def make_sample(output, font):
     doc.save()
 
 
+def make_title_sample(path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        def text(x, y, line, size=10, font="helv"):
+            if x is None:
+                x = (600 - pymupdf.get_text_length(line, fontsize=size, fontname=font)) / 2
+            page.insert_text((x, y), line, fontsize=size, fontname=font)
+        text(None, 84, "A Study of Adaptive Review Schedules for Long-Term", 18, "hebo")
+        text(None, 107, "Memory Retention", 18, "hebo")
+        text(104, 131, "Alex Reed")
+        text(87, 145, "Example University")
+        text(81, 159, "alex@example.org")
+        text(411, 131, "Robin Chen")
+        text(398, 145, "Research Institute")
+        text(395, 159, "robin@example.org")
+        text(44, 201, "ABSTRACT", 11, "hebo")
+        text(44, 222, "Repeated study can improve memory. We measured\nreview intervals and compared three schedules.\nThis experiment tracked recall over six weeks.")
+        text(44, 300, "KEYWORDS", 11, "hebo")
+        text(44, 319, "memory, recall, review")
+        text(44, 360, "ACM Reference Format:", 10, "hebo")
+        text(44, 378, "A. Reed and R. Chen. 2026. A Study of Adaptive\nReview Schedules. https://doi.org/10.0000/sample")
+        text(44, 453, "1   INTRODUCTION", 11, "hebo")
+        text(44, 476, "We first counted the number of reviews and\nmeasured the interval between")
+        text(44, 562, "*Also with the Example Research Center.", 8)
+        text(44, 616, "Permission to make digital or hard copies of this\narticle is provided for classroom use only.", 8)
+        text(318, 200, "successive sessions. The results were consistent\nacross all three groups.")
+        text(318, 278, "The next experiment used shorter intervals. We\nasked students to record their observations and\ncompared the results with their initial scores.")
+        text(318, 370, "2   METHODS", 11, "hebo")
+        text(318, 391, "We collected scores before and after the experiment.\nStudents had time to review their answers.")
+        text(318, 468, "The first group repeated each test twice. The\nsecond group used an adaptive schedule.")
+        text(318, 537, "We checked that each group had the same number\nof participants and the same learning materials.")
+        text(None, 760, "4381", 9)
+        doc.save(path)
+
+
+def make_layout_sample(output):
+    """Two columns, vector charts with live labels, a three-rule table and real raised/lowered glyphs."""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+
+        def text(x, y, value, size=10, font="helv"):
+            page.insert_text((x, y), value, fontsize=size, fontname=font)
+
+        text(54, 55, "Review schedules and memory retention", 20, "hebo")
+        text(44, 103, "We compared the results of three review schedules.\nAll groups used the same set of words. The score\nfor each participant is defined below.")
+        text(92, 168, "E", 13, "tiit")
+        text(101, 171, "i", 8, "tiit")
+        text(108, 168, "= (x", 13, "tiit")
+        text(128, 171, "i", 8, "tiit")
+        text(133, 168, "+ 1)", 13, "tiit")
+        text(156, 162, "2", 8)
+        text(264, 168, "(3)")
+        text(44, 205, "We use")
+        text(82, 205, "x", 10, "tiit")
+        text(87, 208, "i", 7, "tiit")
+        text(92, 205, "to denote the number of reviews.")
+        text(44, 220, "The squared score is")
+        text(142, 220, "y", 10, "tiit")
+        text(147, 216, "2", 7)
+        text(152, 220, "in our example.")
+        text(73, 251, "Table 1: Samples of the dataset", 11, "hebo")
+        for y in (267, 286, 341):
+            page.draw_line((47, y), (282, y), width=.65)
+        for n, cells in enumerate([("Word", "Interval", "Score", "Count"), ("solemn", "1,3,6", "0.8379", "7501"),
+                                   ("dominate", "1,2,3", "0.6350", "7495"), ("nursery", "2,4,8", "0.4925", "7493")]):
+            for x, cell in zip((51, 126, 184, 239), cells):
+                text(x, 280 + n * 18, cell, 10, "hebo" if n == 0 else "helv")
+        text(44, 377, "The table lists the scores for each word. The last\ncolumn reports the number of reviews.")
+        text(44, 438, "2.1   Changes over time", 12, "hebo")
+        text(44, 465, "We then examined changes over time. The first\nchart shows the distribution of review intervals.\nThe second chart summarizes retention.")
+        for n, y in enumerate((104, 300)):
+            page.draw_rect((364, y, 551, y + 123), color=None, fill=(.91, .94, .99))
+            for j in range(5):
+                text(336, y + 4 + 30 * j, str(2000 - 500 * j), 8)
+                page.draw_line((364, y + 30*j), (551, y + 30*j), color=(1, 1, 1))
+            for j in range(9):
+                x = 370 + 20 * j
+                text(x, y + 137, str(j + 1), 8)
+                if not n:
+                    page.draw_rect((x, y + 10 + (j - 4)**2 * 6, x + 16, y + 122), color=None, fill=(.25, .36, .89))
+                else:
+                    for k, color in enumerate(((.1, .6, .4), (.25, .36, .89))):
+                        page.draw_line((x, y + 9 + 11*j + k*18), (x+20, y + 20 + 11*j + k*18), color=color, width=2)
+            text(418, y + 151, "Review interval", 9)
+            text(446, y + 168, "(a)" if not n else "(b)", 9)
+        text(323, 500, "Figure 1: Distribution of intervals and recall.", 10, "hebo")
+        text(323, 540, "Shorter intervals were more common. The model\npredicted a decline in the number of words recalled.")
+        doc.save(output)
+
+
+def check_layout(rows, example):
+    import base64
+    visuals = [r for r in rows if r.get("kind")]
+    assert {r["kind"] for r in visuals} == {"figure", "formula", "table"}, rows[0].keys()
+    table, = [r for r in visuals if r["kind"] == "table"]
+    assert table["cells"][1] == ["solemn", "1,3,6", "0.8379", "7501"] and len(table["cells"]) == 4
+    with pymupdf.open(example) as doc:
+        for row in visuals:
+            x, y, x1, y1 = row["rect"]
+            box = pymupdf.Rect(x*600, y*800, x1*600, y1*800)
+            if row["kind"] == "formula":
+                assert "(3)" in doc[0].get_text(clip=box)
+            if row["kind"] == "figure":
+                assert "2000" in doc[0].get_text(clip=box)
+            original = doc[0].get_pixmap(clip=box, matrix=pymupdf.Matrix(3, 3))
+            assert pymupdf.Pixmap(base64.b64decode(row["png"])).samples == original.samples
+    prose = " ".join(r["translation"] for r in rows if not r.get("kind"))
+    assert "Figure 1:" in prose and "Table 1:" in prose
+    assert not any(s in prose for s in ("2000", "1500", "Review interval", "solemn", "(3)")), prose
+    inline = [r for r in rows if r.get("inline")]
+    scripts = [m for r in inline for m in r["inline"]]
+    assert scripts == [{"base": "x", "sub": "i"}, {"base": "y", "sup": "2"}], scripts
+    assert all("[[FR0]]" in r["translation"] for r in inline)
+
+
 class MockProvider(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -111,7 +226,9 @@ class MockHandler(BaseHTTPRequestHandler):
             "Input": "Eingang",
             "Output": "Ausgang",
         }
-        if "## Here is the input:" in prompt:
+        if prompt.startswith("Translate from "):
+            text = "DE: " + prompt.split("\n\n", 1)[1]
+        elif "## Here is the input:" in prompt:
             items, _ = json.JSONDecoder().raw_decode(prompt.split("## Here is the input:", 1)[1].lstrip())
             text = json.dumps([
                 {"id": item["id"], "output": translations.get(item["input"], item["input"])}
@@ -212,6 +329,10 @@ def integration(args):
     }
     env.pop("FASTREAD_DEEPSEEK_API_KEY", None)
     command = [str(args.backend.resolve())] if args.backend else [sys.executable, "-u", str(ROOT / "server.py")]
+    owner = None
+    if os.name == "nt":
+        owner = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        command.extend(["--zotero-pid", str(owner.pid)])
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=45, trust_env=False) as client, (work / "backend.log").open("wb") as log:
         backend = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -226,10 +347,10 @@ def integration(args):
             uploads = work / "data" / "uploads"
             outputs = work / "data" / "outputs"
 
-            def submit(model, language="de", data=pdf, config=None):
+            def submit(model, language="de", data=pdf, config=None, mode="translation"):
                 return client.post("/api/tasks", headers={"X-API-Key": KEY},
                                    files={"file": ("fixture.pdf", data, "application/pdf")},
-                                   data={"targetLang": language, "modelConfig": json.dumps(
+                                   data={"taskType": mode, "targetLang": language, "modelConfig": json.dumps(
                                        {"endpoint": endpoint, "model": model, **(config or {})})}).raise_for_status().json()
 
             def status(task):
@@ -303,10 +424,71 @@ def integration(args):
             assert report["status"] == "failed" and KEY not in report["error"], report
             assert not list(uploads.iterdir()) and set(outputs.iterdir()) == {mono.parent}
             assert client.get("/api/tasks").json()["total"] == 7
+            assert "paragraph_translation" in client.get("/api/meta").json()["capabilities"]
+            with pymupdf.open(source) as mixed:
+                scan = mixed[0].get_pixmap(dpi=160)
+                page = mixed.new_page(width=600, height=780)
+                page.insert_image(page.rect, pixmap=scan)
+                page = mixed.new_page(width=600, height=800)
+                for k in range(4):
+                    for side, x, offset in [("L", 50, 0), ("R", 315, 7)]:
+                        page.insert_text((x, 125 + k * 135 + offset),
+                                         f"{side}2{k + 1} The first sentence introduces a\n"
+                                         "measured observation in our test study.\n"
+                                         "We compare different sets of data and\n"
+                                         "record each change in the summary.", fontsize=12)
+                scan = page.get_pixmap(dpi=180)
+                page = mixed.new_page(width=600, height=800)
+                page.insert_image(page.rect, pixmap=scan)
+                content = mixed.tobytes()
+            para = submit("paragraphs", data=content, mode="paragraph")
+            assert submit("paragraphs", data=content, mode="paragraph")["id"] == para["id"]
+            result = wait_until(lambda: finished(para), "OCR timed out")
+            assert result["status"] == "completed" and not result["monoOutputUrl"], result
+            rows = client.get(result["paragraphOutputUrl"]).raise_for_status().json()
+            assert {row["page"] for row in rows} == {1, 2, 3, 4, 5, 6}
+            assert all(row["ocr"] == (row["page"] in {4, 6}) for row in rows)
+            assert all(row["translation"].startswith("DE: ") for row in rows if not row.get("kind"))
+            assert any(row.get("kind") == "figure" and row["page"] == 1 for row in rows)
+            for number in (5, 6):
+                boxes = [row["rect"] for row in rows if row["page"] == number]
+                assert sum(box[2] < 0.5 for box in boxes) == 4, boxes
+                assert sum(box[0] > 0.5 for box in boxes) == 4, boxes
+            assert all(0 <= a < c <= 1 and 0 <= b < d <= 1 for a, b, c, d in (r["rect"] for r in rows))
+            assert any("baseline circuit" in row["source"] and row["ocr"] for row in rows)
+            assert submit("paragraphs", data=content, mode="paragraph")["id"] == para["id"]
+            other = submit("paragraphs", data=content)
+            assert other["id"] != para["id"]
+            assert cancel(other)["status"] == "cancelled"
+            example = source.parent / "layout.pdf"
+            make_layout_sample(example)
+            structured = submit("layout-check", data=example.read_bytes(), mode="paragraph")
+            result = wait_until(lambda: finished(structured), "Layout extraction timed out")
+            assert result["status"] == "completed", result
+            layout = client.get(result["paragraphOutputUrl"]).raise_for_status().json()
+            check_layout(layout, example)
+            title_file = work / "title.pdf"
+            make_title_sample(title_file)
+            title_task = submit("title-check", data=title_file.read_bytes(), mode="paragraph")
+            result = wait_until(lambda: finished(title_task), "Title extraction timed out")
+            title_rows = client.get(result["paragraphOutputUrl"]).raise_for_status().json()
+            assert title_rows[0]["translation"] == "DE: A Study of Adaptive Review Schedules for Long-Term Memory Retention"
+            assert title_rows[0]["rect"][3] > .14 and "Alex Reed" in title_rows[1]["source"]
+            print("Title: two centered lines translated together, original bounds include both lines")
+            print("Layout: table grid, inline scripts, original numbered equation and vector plots passed")
+            assert not list(uploads.iterdir())
+            print("Paragraph translation: native text, real scan OCR, coordinates, duplicate and mode separation passed")
             assert not provider.calls["must-not-run"]
             assert client.get("/health").is_success
             print("API: repeat cache hit, model/config/language separation, error cleanup, Range and healthy backend", flush=True)
+            if owner:
+                assert backend.poll() is None
+                owner.communicate(timeout=10)
+                assert backend.wait(timeout=20) == 0
+                print("Windows: backend exited when its host closed without a shutdown request", flush=True)
         finally:
+            if owner and owner.poll() is None:
+                owner.communicate(timeout=10)
             for gate in provider.gates.values():
                 gate.set()
             if backend.poll() is None:

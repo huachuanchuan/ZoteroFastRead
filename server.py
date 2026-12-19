@@ -31,6 +31,7 @@ def _startup_log(message: str) -> None:
 _startup_log("module import start")
 
 import asyncio
+import base64
 import functools
 import hashlib
 import logging
@@ -47,7 +48,7 @@ import uuid
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import PackageNotFoundError, version
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, chdir
 from typing import Any, Dict, List, Optional
 
 _startup_log("stdlib imports complete")
@@ -103,9 +104,10 @@ MAX_PAGE_CHARS = 6000
 
 _BABELDOC_CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
 _ANTHROPIC_MESSAGES_SUFFIX = "/messages"
-BACKEND_API_VERSION = "0.4.0"
+BACKEND_API_VERSION = "0.5.0"
 # Bump when the bridge changes output or cache semantics.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+PARAGRAPH_CACHE_VERSION = 4
 logger = logging.getLogger(__name__)
 
 
@@ -123,6 +125,8 @@ class TaskInfo(BaseModel):
     created_at: str
     updated_at: str
     document_name: str
+    taskType: str = "translation"
+    paragraphOutputUrl: Optional[str] = None
     dualOutputUrl: Optional[str] = None
     monoOutputUrl: Optional[str] = None
     dualOutputPath: Optional[str] = None
@@ -293,10 +297,12 @@ def resolve_openai_base_url(endpoint: str) -> str:
 def build_task_cache_key(
     pdf_hash: str, source_lang: str, target_lang: str, engine: str,
     provider_config_id: Optional[str], model_config: Dict[str, Any], api_key: str,
+    task_type: str = "translation",
 ) -> str:
     qps = resolve_babeldoc_qps()
     settings = [
-        CACHE_VERSION, BACKEND_API_VERSION, babeldoc_version(),
+        PARAGRAPH_CACHE_VERSION if task_type == "paragraph" else CACHE_VERSION,
+        BACKEND_API_VERSION, babeldoc_version(), task_type,
         pdf_hash, source_lang, target_lang, engine, provider_config_id,
         resolve_model(engine, model_config), resolve_endpoint(model_config), model_config,
         hashlib.sha256(api_key.encode()).hexdigest(),
@@ -420,12 +426,305 @@ def run_babeldoc_translation(
     return _resolve_babeldoc_outputs(output_dir, target_lang)
 
 
+def cached_layout_model():
+    """Use BabelDOC's verified local model without initiating a first-run download."""
+    try:
+        from babeldoc.assets.assets import verify_file
+        from babeldoc.assets.embedding_assets_metadata import DOCLAYOUT_YOLO_DOCSTRUCTBENCH_IMGSZ1024ONNX_SHA3_256
+        from babeldoc.const import get_cache_file_path
+        from babeldoc.docvision.base_doclayout import DocLayoutModel
+
+        path = get_cache_file_path("doclayout_yolo_docstructbench_imgsz1024.onnx", "models")
+        if verify_file(path, DOCLAYOUT_YOLO_DOCSTRUCTBENCH_IMGSZ1024ONNX_SHA3_256):
+            return DocLayoutModel.load_onnx()
+    except Exception:
+        logger.warning("Layout model unavailable, using PDF geometry", exc_info=True)
+    return None
+
+
+def page_regions(page, model, lines):
+    import pymupdf
+
+    regions = []
+    def add(kind, box):
+        box = box & page.rect
+        if box.is_empty:
+            return
+        for existing, other in regions:
+            if (box & other).get_area() > .5 * min(box.get_area(), other.get_area()):
+                if existing == kind and box.get_area() < other.get_area() * 1.5:
+                    other.include_rect(box)
+                return
+        regions.append((kind, box))
+
+    if model:
+        import numpy as np
+
+        scale = 1024 / max(page.rect.width, page.rect.height)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=False)
+        image = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        try:
+            result = model.predict(image)[0]
+            detections = result.boxes
+        except Exception:
+            logger.warning("Layout inference failed on page %s, using PDF geometry", page.number + 1, exc_info=True)
+            detections = []
+        for box in detections:
+            kind = result.names[int(box.cls)]
+            if kind in ("figure", "table", "isolate_formula") and box.conf >= .5:
+                add("formula" if kind == "isolate_formula" else kind,
+                    pymupdf.Rect([float(v) / scale for v in box.xyxy]))
+
+    # Embedded rasters, excluding scanner backgrounds and small decorative icons.
+    for info in page.get_image_info():
+        rect = pymupdf.Rect(info["bbox"]) * page.rotation_matrix
+        if rect.width > 55 and rect.height > 35 and rect.get_area() < .78 * page.rect.get_area():
+            add("figure", rect)
+
+    # Three horizontal rules of equal width are common in scientific tables.
+    rules = {}
+    paths = page.get_drawings()
+    for path in paths:
+        for item in path["items"]:
+            if item[0] == "re":
+                rect = item[1] * page.rotation_matrix
+                if rect.width > 70:
+                    key = (round(rect.x0), round(rect.x1))
+                    rules.setdefault(key, set()).update([round(rect.y0), round(rect.y1)])
+            if item[0] != "l":
+                continue
+            a, b = (pt * page.rotation_matrix for pt in item[1:3])
+            if abs(a.y - b.y) < 1 and abs(a.x - b.x) > 70:
+                key = (round(min(a.x, b.x)), round(max(a.x, b.x)))
+                rules.setdefault(key, set()).add(round(a.y))
+    for (x, end), ys in rules.items():
+        points = sorted(ys)
+        for top, middle, bottom in zip(points, points[1:], points[2:]):
+            if 5 <= middle - top <= 35 and 8 <= bottom - middle < page.rect.height / 2:
+                box = pymupdf.Rect(x, top, end, bottom)
+                header = [r for r, _ in lines if x <= r.x0 < end and top < (r.y0 + r.y1)/2 < middle]
+                body = [r for r, _ in lines if x <= r.x0 < end and middle < (r.y0 + r.y1)/2 < bottom]
+                if len(header) >= 2 and len(body) >= 2 and not any(r.height > 38 for r in header):
+                    add("table", box)
+
+    # Vector drawings lack a single image object. Include tick labels and subfigure letters.
+    for cluster in page.cluster_drawings(drawings=paths) if paths else []:
+        box = cluster * page.rotation_matrix
+        if box.width < 80 or box.height < 45 or box.get_area() > .65 * page.rect.get_area():
+            continue
+        if any(box.intersects(other) for _, other in regions):
+            continue
+        around = box + (-38, -10, 12, 50)
+        labels = [r for r, text in lines if around.contains(r) and len(text) <= 24]
+        if len(labels) >= 3:
+            for label in labels:
+                box |= label
+            add("figure", box)
+
+    for rect, text in lines:
+        if len(text) < 140 and re.search(r"[=≈≔∑∫≤≥]", text) and (
+            re.search(r"\(\d+[a-z]?\)\s*$", text) or
+            not re.search(r"[A-Za-z]{5,}", text) and not re.search(r"[\u4e00-\u9fff]", text)
+        ):
+            add("formula", rect)
+    for kind, box in regions:
+        # Extend to the actual glyphs, including separately detected equation numbers.
+        for rect, text in lines:
+            if kind == "formula" and re.fullmatch(r"\(\d+(?:\.\d+)*[a-z]?\)", text):
+                if abs((box.y0 + box.y1 - rect.y0 - rect.y1) / 2) < 8 and 0 <= rect.x0 - box.x1 < page.rect.width * .33:
+                    box |= rect
+            if (rect & box).get_area() > rect.get_area() * .55:
+                box |= rect
+        yield kind, (box + (-2, -2, 2, 2)) & page.rect
+
+
+def table_cells(page, box):
+    """Only rebuild a grid if every row has the same aligned cell boundaries."""
+    words = page.get_text("words", clip=box)
+    rows = []
+    for word in sorted(words, key=lambda w: w[1]):
+        if not rows or word[1] - rows[-1][0][1] > 2:
+            rows.append([])
+        rows[-1].append(word)
+    if len(rows) < 2 or not 2 <= len(rows[0]) <= 16:
+        return None
+    for row in rows:
+        row.sort(key=lambda w: w[0])
+        if len(row) != len(rows[0]) or any(abs(a[0]-b[0]) > 4 for a, b in zip(row, rows[0])):
+            return None
+    # A flattened subscript in a header would change the meaning. Use the crop instead.
+    if any(abs(w[1] - row[0][1]) > 1 or abs(w[3] - row[0][3]) > 1 for row in rows for w in row):
+        return None
+    return [[w[4] for w in row] for row in rows]
+
+
+def inline_scripts(spans, inline):
+    """Protect reduced glyphs offset from the baseline using local placeholders."""
+    result = ""
+    for i, span in enumerate(spans):
+        text = span["text"]
+        prev = spans[i-1]
+        if i and text.strip() and span["size"] < prev["size"] * .9 and not text.startswith(" "):
+            delta = span["origin"][1] - prev["origin"][1]
+            base = re.search(r"[\wΔδθαβγ]+$", result)
+            if base and abs(delta) > prev["size"] * .1 and len(text) <= 20:
+                script = "sub" if delta > 0 else "sup"
+                result = result[:base.start()] + f"[[FR{len(inline)}]]"
+                inline.append({"base": base[0], script: text.strip()})
+                continue
+        result += text
+    return result.strip()
+
+
+def paragraph_blocks(page, blocks, regions):
+    """Separate lines that MuPDF grouped across a central gutter before translation."""
+    import pymupdf
+
+    width = page.rect.width
+    for block in blocks:
+        if block["type"] != 0:
+            continue
+        lines = []
+        for line in block["lines"]:
+            text = "".join(span["text"] for span in line["spans"]).strip()
+            if text and text.strip("\ufffd"):
+                rect = pymupdf.Rect(line["bbox"]) * page.rotation_matrix
+                if any((box & rect).get_area() > .5 * rect.get_area() for _, box in regions):
+                    continue
+                lines.append((rect, line["spans"]))
+        if not lines:
+            continue
+        left = [entry for entry in lines if entry[0].x1 <= width * 0.5]
+        right = [entry for entry in lines if entry[0].x0 >= width * 0.5]
+        groups = [lines]
+        if left and right and len(left) + len(right) == len(lines):
+            gap = min(r.x0 for r, _ in right) - max(r.x1 for r, _ in left)
+            top = max(min(r.y0 for r, _ in side) for side in (left, right))
+            bottom = min(max(r.y1 for r, _ in side) for side in (left, right))
+            if gap >= width * 0.02 and top < bottom:
+                groups = [left, right]
+        for group in groups:
+            bounds = pymupdf.Rect()
+            for rect, _ in group:
+                bounds |= rect
+            inline = []
+            source = "\n".join(inline_scripts(spans, inline) for _, spans in group)
+            yield bounds & page.rect, source, inline
+
+
+def join_title_lines(rows):
+    """Translate a wrapped, centered first-page title as a single semantic unit."""
+    top = sorted((r for r in rows if r["page"] == 1 and r["rect"][1] < .25), key=lambda r: r["rect"][1])
+    for i, first in enumerate(top):
+        x, y, end, bottom = first["rect"]
+        if end - x < .5 or abs(x + end - 1) > .1 or first.get("kind") or first.get("inline"):
+            continue
+        height = bottom - y
+        if height < .017 or "\n" in first["source"]:
+            return
+        for line in top[i + 1:i + 3]:
+            a, b, c, d = line["rect"]
+            if (line.get("kind") or line.get("inline") or abs(a + c - 1) > .1
+                    or not -.4 * height < b - bottom < .5 * height or not .8 * height <= d - b <= 1.2 * height
+                    or re.search(r"[\n@]|^(abstract|keywords|摘要|关键词)\b", line["source"], re.I)):
+                break
+            first["source"] += " " + line["source"]
+            first["isTitle"] = True
+            first["rect"] = [min(x, a), y, max(end, c), d]
+            x, end, bottom = first["rect"][0], first["rect"][2], d
+            rows.remove(line)
+        return
+
+
+def extract_paragraphs(upload_path: Path, source_lang: str) -> list[dict]:
+    import pymupdf
+
+    tessdata = ROOT / "tessdata" if is_frozen_runtime() else Path(
+        os.environ.get("TESSDATA_PREFIX", ROOT / ".fastread-build" / "tessdata")
+    )
+    if not is_frozen_runtime() and (Path(sys.prefix) / "tessdata").is_dir():
+        tessdata = Path(sys.prefix) / "tessdata"
+    language = "chi_sim+eng" if source_lang.lower().startswith(("zh", "auto")) else "eng"
+    paragraphs = []
+    model = cached_layout_model()
+    with pymupdf.open(upload_path) as document:
+        for page in document:
+            blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_BLOCKS)["blocks"]
+            scanned = not any(b["type"] == 0 and b["lines"] for b in blocks)
+            if scanned:
+                dpi = max(1, min(220, int(4000 * 72 / max(page.rect.width, page.rect.height))))
+                # Tesseract on Windows cannot reliably open non-ASCII absolute paths.
+                # This phase runs in a dedicated worker before starting its translation threads.
+                with chdir(tessdata):
+                    textpage = page.get_textpage_ocr(language=language, full=True, dpi=dpi, tessdata=".")
+                blocks = textpage.extractDICT()["blocks"]
+            lines = [(pymupdf.Rect(line["bbox"]) * page.rotation_matrix,
+                      "".join(span["text"] for span in line["spans"]).strip())
+                     for block in blocks if block["type"] == 0 for line in block["lines"]]
+            regions = list(page_regions(page, model, lines))
+
+            def append_row(rect, source, **extra):
+                paragraphs.append({
+                    "page": page.number + 1, "source": source, "ocr": scanned,
+                    "rect": [rect.x0 / page.rect.width, rect.y0 / page.rect.height,
+                             rect.x1 / page.rect.width, rect.y1 / page.rect.height],
+                    **extra,
+                })
+
+            for rect, source, inline in paragraph_blocks(page, blocks, regions):
+                if not rect.is_empty:
+                    append_row(rect, source, **({"inline": inline} if inline else {}))
+            for kind, box in regions:
+                scale = min(3, 1500 / max(box.width, box.height))
+                pix = page.get_pixmap(clip=box, matrix=pymupdf.Matrix(scale, scale), annots=False)
+                cells = table_cells(page, box) if kind == "table" and not scanned and not page.rotation else None
+                append_row(box, kind, kind=kind, png=base64.b64encode(pix.tobytes("png")).decode("ascii"),
+                           **({"cells": cells} if cells else {}))
+    if not paragraphs:
+        raise ValueError("No readable text found after text extraction and OCR.")
+    join_title_lines(paragraphs)
+    return paragraphs
+
+
+def translate_paragraphs(upload_path, pending, source_lang, target_lang, engine, model_config, api_key):
+    paragraphs = extract_paragraphs(upload_path, source_lang)
+
+    def translate(row):
+        if row.get("kind"):
+            return row["source"]
+        prompt = resolve_system_prompt(target_lang, model_config)
+        if row.get("inline"):
+            prompt += " Copy every math placeholder such as [[FR0]] verbatim exactly once."
+        result = []
+        for chunk in chunk_text(row["source"]):
+            text = call_deepseek_translate(
+                endpoint=resolve_endpoint(model_config), api_key=api_key,
+                model=resolve_model(engine, model_config), source_lang=source_lang, target_lang=target_lang,
+                system_prompt=prompt, text=chunk,
+            ).strip()
+            if not text:
+                raise ValueError("Empty paragraph translation")
+            result.append(text)
+        translated = "\n".join(result)
+        for i in range(len(row.get("inline", []))):
+            if translated.count(f"[[FR{i}]]") != 1:
+                row["mathWarning"] = True
+                break
+        return translated
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for index, translated in enumerate(pool.map(translate, paragraphs), 1):
+            paragraphs[index - 1]["translation"] = translated
+            (upload_path.parent / "progress").write_text(str(index * 99 // len(paragraphs)))
+    (pending / "paragraphs.json").write_text(json.dumps(paragraphs, ensure_ascii=False), encoding="utf-8")
+
+
 def translation_worker(connection) -> None:
     """Wait for the parent to contain the process before starting any translation."""
     if os.name != "nt":
         os.setsid()
     with connection:
-        upload_dir, source_lang, target_lang, engine, model_config, api_key = connection.recv()
+        upload_dir, source_lang, target_lang, engine, model_config, api_key, task_type = connection.recv()
         upload_path = upload_dir / "input.pdf"
         output_dir = upload_dir / "work"
         output_dir.mkdir()
@@ -436,6 +735,10 @@ def translation_worker(connection) -> None:
         allow_plain = _is_true_env("FASTREAD_ALLOW_PLAIN_FALLBACK", False)
         result = None
         try:
+            if task_type == "paragraph":
+                translate_paragraphs(upload_path, pending, source_lang, target_lang, engine, model_config, api_key)
+                connection.send(None)
+                return
             if _is_true_env("FASTREAD_ENABLE_BABELDOC", True) and protocol == "openai":
                 try:
                     result = run_babeldoc_translation(
@@ -953,6 +1256,7 @@ async def backend_meta() -> Dict[str, Any]:
             "provider_test",
             "anthropic_messages",
             "task_subscription_cancellation",
+            "paragraph_translation",
         ],
         "supportsProviderTest": True,
     }
@@ -1022,6 +1326,11 @@ async def list_tasks(page: int = 1, pageSize: int = 20) -> Dict[str, Any]:
 
 def task_response(task: TaskInfo, subscribe: bool = False) -> dict[str, Any]:
     response = task.model_dump()
+    if task.taskType == "paragraph" and task.status == "processing":
+        try:
+            response["progress"] = int((UPLOAD_DIR / task.id / "progress").read_text())
+        except (OSError, ValueError):
+            pass
     if subscribe:
         token = uuid.uuid4().hex
         TASK_SUBSCRIBERS[task.id].add(token)
@@ -1056,8 +1365,8 @@ async def create_task(
     provider_config_id: Optional[str] = Form(None, alias="providerConfigId"),
     model_config_input: Optional[str] = Form(None, alias="modelConfig"),
 ) -> Dict[str, Any]:
-    if task_type != "translation":
-        raise HTTPException(status_code=400, detail="Only translation taskType is supported")
+    if task_type not in {"translation", "paragraph"}:
+        raise HTTPException(status_code=400, detail="Unsupported taskType")
 
     model_config = parse_model_config(model_config_input)
     api_key = read_api_key(request, model_config)
@@ -1075,7 +1384,7 @@ async def create_task(
                 incoming.write(chunk)
 
         cache_key = build_task_cache_key(
-            digest.hexdigest(), source_lang, target_lang, engine, provider_config_id, model_config, api_key,
+            digest.hexdigest(), source_lang, target_lang, engine, provider_config_id, model_config, api_key, task_type,
         )
         # No await between this lookup and registering a new task. Concurrent uploads
         # can hash independently, but only the first request starts a translation.
@@ -1083,8 +1392,8 @@ async def create_task(
         if cached is not None:
             if cached.status in {"queued", "processing"}:
                 return task_response(cached, subscribe=True)
-            if (cached.status == "completed" and Path(cached.monoOutputPath).is_file()
-                    and Path(cached.dualOutputPath).is_file()):
+            files = ["paragraphs.json"] if task_type == "paragraph" else ["mono_output.pdf", "dual_output.pdf"]
+            if cached.status == "completed" and all((OUTPUT_DIR / cached.id / name).is_file() for name in files):
                 return task_response(cached)
 
         task_id = str(uuid.uuid4())
@@ -1094,13 +1403,13 @@ async def create_task(
             temporary_path.replace(upload_dir / "input.pdf")
             now = utc_now_iso()
             task = TaskInfo(
-                id=task_id, status="queued", created_at=now, updated_at=now,
+                id=task_id, taskType=task_type, status="queued", created_at=now, updated_at=now,
                 document_name=document_name.strip() or file.filename or "document.pdf", cacheKey=cache_key,
             )
             TASKS[task_id] = task
             TASK_KEY_CACHE[cache_key] = task_id
             TASK_SUBSCRIBERS[task_id] = set()
-            parameters = (upload_dir, source_lang, target_lang, engine, model_config, api_key)
+            parameters = (upload_dir, source_lang, target_lang, engine, model_config, api_key, task_type)
             runner = asyncio.create_task(run_translation_task(
                 task, parameters, resolve_public_base_url(request), request.app.state.translation_slots,
             ))
@@ -1123,10 +1432,13 @@ async def run_translation_task(task: TaskInfo, parameters, base_url: str, slots:
             await run_worker(parameters)
             output_dir = OUTPUT_DIR / task.id
             (UPLOAD_DIR / task.id / "publish").replace(output_dir)
-            task.dualOutputUrl = f"{base_url}/files/{task.id}/dual_output.pdf"
-            task.monoOutputUrl = f"{base_url}/files/{task.id}/mono_output.pdf"
-            task.dualOutputPath = str(output_dir / "dual_output.pdf")
-            task.monoOutputPath = str(output_dir / "mono_output.pdf")
+            if task.taskType == "paragraph":
+                task.paragraphOutputUrl = f"{base_url}/files/{task.id}/paragraphs.json"
+            else:
+                task.dualOutputUrl = f"{base_url}/files/{task.id}/dual_output.pdf"
+                task.monoOutputUrl = f"{base_url}/files/{task.id}/mono_output.pdf"
+                task.dualOutputPath = str(output_dir / "dual_output.pdf")
+                task.monoOutputPath = str(output_dir / "mono_output.pdf")
             task.status = "completed"
     except asyncio.CancelledError:
         task.status = "cancelled"
@@ -1190,7 +1502,7 @@ async def cancel_task(task_id: str, cancel_token: str = Header("", alias="X-Fast
 
 @app.api_route("/files/{task_id}/{filename}", methods=["GET", "HEAD"])
 async def get_output_file(task_id: str, filename: str) -> FileResponse:
-    if filename not in {"dual_output.pdf", "mono_output.pdf"}:
+    if filename not in {"dual_output.pdf", "mono_output.pdf", "paragraphs.json"}:
         raise HTTPException(status_code=404, detail="Unsupported filename")
 
     file_path = OUTPUT_DIR / task_id / filename
@@ -1205,7 +1517,8 @@ async def get_output_file(task_id: str, filename: str) -> FileResponse:
         "Cache-Control": "no-store",
         "Content-Disposition": f"inline; filename=\"{filename}\""
     }
-    return FileResponse(str(file_path), media_type="application/pdf", headers=headers)
+    media_type = "application/json" if filename == "paragraphs.json" else "application/pdf"
+    return FileResponse(str(file_path), media_type=media_type, headers=headers)
 
 
 if __name__ == "__main__":
@@ -1254,4 +1567,18 @@ if __name__ == "__main__":
     _startup_log(f"starting uvicorn port={selected_port}")
     local_server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=selected_port))
     app.state.local_server = local_server
+    if os.name == "nt" and sys.argv[1:2] == ["--zotero-pid"]:
+        # Zotero can close its network stack before the add-on's shutdown POST.
+        import threading
+        import win32api
+        import win32con
+        import win32event
+
+        owner = win32api.OpenProcess(win32con.SYNCHRONIZE, False, int(sys.argv[2]))
+
+        def wait_for_zotero():
+            win32event.WaitForSingleObject(owner, win32event.INFINITE)
+            local_server.should_exit = True
+
+        threading.Thread(target=wait_for_zotero, daemon=True).start()
     local_server.run()

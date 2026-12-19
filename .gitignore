@@ -13,6 +13,8 @@ data/*.log.*
 .env.*
 !.env.example
 fastRead-Python.xpi
+fastRead-*-Windows-*.xpi
+setup-lite.cmd
 Zotero-DeepRead.xpi
 bin/fastread-server.exe
 bin/fastread-server-linux

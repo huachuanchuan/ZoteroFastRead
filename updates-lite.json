@@ -1,0 +1,19 @@
+{
+  "addons": {
+    "fastread@example.com": {
+      "updates": [
+        {
+          "version": "0.5.6",
+          "update_link": "https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Lite.xpi",
+          "update_hash": "sha256:5ffdeb44eb79df702bcad043007cb6470d91d44e605540a7cf47f632399409c9",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "7.0",
+              "strict_max_version": "10.0.*"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

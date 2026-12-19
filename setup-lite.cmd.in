@@ -1,0 +1,51 @@
+@echo off
+setlocal
+cd /d "%SystemRoot%"
+echo fastRead Lite - Windows x64. Close Zotero before setup.
+set "ENVROOT=%LOCALAPPDATA%\fastread\lite-312"
+set "PY=%ENVROOT%\Scripts\python.exe"
+set "CHECK=import sys,sysconfig; sys.exit(not (sys.version_info[:2]==(3,12) and sysconfig.get_platform()=='win-amd64'))"
+if defined FASTREAD_PYTHON goto configured
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
+  set "FASTREAD_PYTHON=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+  goto configured
+)
+py -3.12 -I -c "%CHECK%" >nul 2>&1
+if errorlevel 1 (
+  set "FASTREAD_PYTHON=python"
+  goto configured
+)
+py -3.12 -I -m venv "%ENVROOT%" || goto failed
+goto install
+:configured
+"%FASTREAD_PYTHON%" -I -c "%CHECK%" || goto failed
+"%FASTREAD_PYTHON%" -I -m venv "%ENVROOT%" || goto failed
+:install
+"%PY%" -I -c "%CHECK%" || goto failed
+"%PY%" -I -c "import sys,pathlib; p=pathlib.Path(sys.prefix); (p/'ready').unlink(missing_ok=True); (p/'tessdata').mkdir(exist_ok=True)" || goto failed
+(
+@WHEELS@
+) > "%ENVROOT%\runtime.lock" || goto failed
+if defined FASTREAD_WHEELHOUSE (
+  "%PY%" -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --no-index --find-links "%FASTREAD_WHEELHOUSE%" -r "%ENVROOT%\runtime.lock" || goto failed
+) else (
+  "%PY%" -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r "%ENVROOT%\runtime.lock" || goto failed
+)
+"%PY%" -I -m pip --isolated --disable-pip-version-check check || goto failed
+"%PY%" -I -c "import babeldoc._rust_il,win32job,pymupdf,fastapi,uvicorn" || goto failed
+call :ocr eng.traineddata 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2 || goto failed
+call :ocr chi_sim.traineddata a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730 || goto failed
+call :ocr LICENSE cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 || goto failed
+echo OK>"%ENVROOT%\ready" || goto failed
+echo fastRead Lite is ready. Install the Lite XPI and restart Zotero.
+if not defined FASTREAD_UNATTENDED pause
+exit /b 0
+
+:ocr
+"%PY%" -I -c "import sys,hashlib,requests,pathlib; p=pathlib.Path(sys.prefix)/'tessdata'/sys.argv[1]; valid=lambda b: hashlib.sha256(b).hexdigest()==sys.argv[2]; b=p.read_bytes() if p.exists() else b''; b=b if valid(b) else requests.get('https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/'+p.name,timeout=90).content; valid(b) or sys.exit('OCR download failed: '+p.name); p.write_bytes(b)" %1 %2
+exit /b %errorlevel%
+
+:failed
+echo Setup failed. Check 64-bit CPython 3.12, internet access and the errors above.
+if not defined FASTREAD_UNATTENDED pause
+exit /b 1

@@ -1,5 +1,5 @@
 const ADDON_ID = "fastread@example.com";
-const FASTREAD_BOOTSTRAP_VERSION = "0.2.14-stable-anchor-cancel-20260529";
+const FASTREAD_BOOTSTRAP_VERSION = "0.5.6";
 
 function fastReadBootstrapLog(message, level = "debug") {
   const text = `[fastRead][bootstrap ${FASTREAD_BOOTSTRAP_VERSION}] ${String(message || "")}`;
@@ -205,6 +205,7 @@ const LOCAL_REMOTE_BASE_URL_CANDIDATES = Object.freeze([
   "http://localhost:38000"
 ]);
 const BACKEND_SCRIPT_ZIP_ENTRY_PATH = "server.py";
+let _windowsLite = false;
 const BACKEND_BINARY_ZIP_ENTRY_BY_OS = Object.freeze({
   WINNT: "bin/fastread-server.exe",
   Linux: "bin/fastread-server-linux",
@@ -504,6 +505,8 @@ const BACKEND_BRIDGE_GLOBAL_NAME = "ZoteroFastReadEnsureLocalBackend";
 
 function install() {}
 
+let fastReadSidebar;
+
 async function startup(addonData) {
   const rawRootURI = String(addonData?.rootURI || "");
   _rootURI = rawRootURI && !rawRootURI.endsWith("/") ? `${rawRootURI}/` : rawRootURI;
@@ -542,8 +545,22 @@ async function startup(addonData) {
 
   try {
     attachPreferenceWindowHooks();
-    attachMainWindowHooks();
-    registerReaderHooks();
+    if (Zotero.ItemPaneManager?.registerSection) {
+      const scope = {
+        Zotero, IOUtils, PathUtils, addonID: ADDON_ID, icon: _rootURI + "bg.svg", pane: PREF_PANE_ID,
+        getBatchTranslateConfig, getBatchSources, getBatchPreferredSourceKey, listBatchPdfFilesBySource,
+        getBatchAttachmentFilePath, getFileNameFromPath, isPdfAttachmentItem, isTranslatedFileName,
+        resolveBatchRemoteBaseURL, submitBatchTranslationTask, pollBatchTaskUntilComplete,
+        cancelBatchTranslationTask, downloadBatchTaskOutput, fetchWithTimeout, buildBatchCreateTaskURL,
+        waitForReaderByItemID, getParentDirectory, joinPath, TRANSLATED_PDF_FILE_NAME,
+      };
+      Services.scriptloader.loadSubScript(_rootURI + "sidebar.js", scope);
+      fastReadSidebar = scope.createFastReadSidebar();
+    }
+    else {
+      attachMainWindowHooks();
+      registerReaderHooks();
+    }
     fastReadBootstrapLog("startup hooks attached");
   }
   catch (error) {
@@ -559,6 +576,8 @@ async function shutdown() {
   }
 
   detachPreferenceWindowHooks();
+  await fastReadSidebar?.destroy();
+  fastReadSidebar = null;
   detachMainWindowHooks();
   unregisterReaderHooks();
   await stopBackendServer();
@@ -634,6 +653,10 @@ async function ensureBackendServerStarted() {
     await _backendStartPromise;
     return isBackendHealthy();
   }
+  // A second submission must not shut down the worker serving the first one.
+  if (_backendManagedByAddon && _backendProcess?.isRunning) {
+    return isBackendHealthy();
+  }
 
   _backendStartPromise = (async () => {
     const requireBundledBackend = shouldRequireBundledBackendForCurrentOS();
@@ -646,12 +669,17 @@ async function ensureBackendServerStarted() {
       return;
     }
 
+    if (_windowsLite && !resolvePythonCommandForServer()) {
+      Zotero.logError("fastRead Lite: run setup-lite.cmd before starting Zotero.");
+      return;
+    }
     if (requireBundledBackend) {
       await shutdownExistingLocalBackendServer();
     }
 
     await startBackendServer(_backendExePath, {
       allowReuseExisting: !requireBundledBackend,
+      allowPythonFallbackOnBundledOS: _windowsLite,
     });
   })()
     .catch((error) => {
@@ -835,7 +863,9 @@ function materializeBackendExecutable(rootURI) {
       return extractBackendEntry(zipReader, tempDir, bundledBackendEntryPath, { executable: true });
     }
 
-    if (shouldRequireBundledBackendForCurrentOS()) {
+    // Only the Windows Lite package carries the runtime lock instead of an executable.
+    _windowsLite = Services.appinfo.OS === "WINNT" && zipReader.hasEntry("requirements-win.lock");
+    if (!_windowsLite && shouldRequireBundledBackendForCurrentOS()) {
       Zotero.logError(`fastRead: required bundled backend entry is missing for ${Services.appinfo.OS}. Expected ${bundledBackendEntryPath || "(unknown)"}.`);
       return "";
     }
@@ -928,6 +958,12 @@ function resolvePythonCommandForServer() {
   const isWindows = Services.appinfo.OS === "WINNT";
   if (isWindows) {
     const localAppData = Services.env?.get("LOCALAPPDATA") || "";
+    if (_windowsLite) {
+      const root = `${localAppData}\\fastread\\lite-312`;
+      const executable = toExistingLocalFile(`${root}\\Scripts\\pythonw.exe`);
+      return localAppData && executable && toExistingLocalFile(`${root}\\ready`)
+        ? { executable, argsPrefix: ["-I"] } : null;
+    }
     const candidates = [
       localAppData ? `${localAppData}\\Programs\\Python\\Python312\\pythonw.exe` : "",
       localAppData ? `${localAppData}\\Programs\\Python\\Python312\\python.exe` : "",
@@ -968,16 +1004,15 @@ function resolvePythonCommandForServer() {
 }
 
 async function shutdownExistingLocalBackendServer() {
-  for (const candidate of LOCAL_REMOTE_BASE_URL_CANDIDATES) {
-    const base = trimTrailingSlash(candidate);
-    if (!base) {
-      continue;
-    }
-    try {
-      await fetchWithTimeout(`${base}/shutdown`, { method: "POST", cache: "no-store" }, 1200);
-    }
-    catch (_error) {
-    }
+  // A delayed POST to an unused port can arrive after the new Lite server binds.
+  if (!(await isBackendHealthy())) return;
+  const base = _lastBackendHealthyBaseURL;
+  if (!LOCAL_REMOTE_BASE_URL_CANDIDATES.includes(base)) return;
+  try {
+    await fetchWithTimeout(`${base}/shutdown`, { method: "POST", cache: "no-store" }, 1200);
+    await waitForBackendDown();
+  }
+  catch (_error) {
   }
 }
 
@@ -1034,6 +1069,9 @@ async function startBackendServer(scriptPath, options = {}) {
   else {
     processExecutable = backendFile;
     args = [];
+  }
+  if (Services.appinfo.OS === "WINNT") {
+    args.push("--zotero-pid", String(Services.appinfo.processID));
   }
 
   try {
@@ -4799,12 +4837,12 @@ async function listBatchPdfFilesBySource(source) {
   return listBatchLibraryPdfFiles(source.libraryID);
 }
 
-function getBatchTranslateConfig() {
+function getBatchTranslateConfig(profileID) {
   const intervalMs = Math.max(500, Number(readPref(PREF_KEYS.remotePollIntervalMs)) || 1500);
   const timeoutSec = Math.max(7200, Number(readPref(PREF_KEYS.remotePollTimeoutSec)) || 7200);
   const activeSelection = resolveActiveModelSelection(
     readPref(PREF_KEYS.remoteModelConfig),
-    readPref(PREF_KEYS.remoteActiveModelId),
+    profileID || readPref(PREF_KEYS.remoteActiveModelId),
     readPref(PREF_KEYS.remoteProvider) || "deepseek",
     readPref(PREF_KEYS.remoteModel) || "deepseek-chat",
     readPref(PREF_KEYS.remoteSourceLang) || "en",
@@ -4814,6 +4852,8 @@ function getBatchTranslateConfig() {
     baseURL: trimTrailingSlash(readPref(PREF_KEYS.remoteBaseURL)),
     apiKey: resolveEffectiveAPIKey(activeSelection.modelConfigObject, readPref(PREF_KEYS.remoteApiKey)),
     providerConfigId: activeSelection.providerID,
+    profileID: activeSelection.activeModelID,
+    options: activeSelection.options,
     sourceLang: activeSelection.sourceLang,
     targetLang: activeSelection.targetLang,
     modelConfig: safeJSONStringifyModelConfig(activeSelection.modelConfigObject),
@@ -4838,6 +4878,9 @@ function resolveBatchDetailRequestTimeoutMs(config) {
 }
 
 async function resolveBatchRemoteBaseURL(config) {
+  if (_windowsLite && !resolvePythonCommandForServer()) {
+    throw new Error("fastRead Lite 需要先运行 setup-lite.cmd 配置 Python 环境，然后重启 Zotero。");
+  }
   const headers = buildBatchRemoteHeaders(config);
   const forceLocalBackend = shouldRequireBundledBackendForCurrentOS();
   const explicit = trimTrailingSlash(config?.baseURL);
@@ -4854,7 +4897,9 @@ async function resolveBatchRemoteBaseURL(config) {
   }
 
   await ensureBackendServerStarted();
-  for (const candidate of LOCAL_REMOTE_BASE_URL_CANDIDATES) {
+  const candidates = new Set([_lastBackendHealthyBaseURL, ...LOCAL_REMOTE_BASE_URL_CANDIDATES]);
+  for (const candidate of candidates) {
+    if (!candidate) continue;
     const probe = await probeRemoteTasksAPI(candidate, headers, {
       requireFastReadHealth: true
     });
@@ -5064,7 +5109,7 @@ async function submitBatchTranslationTask(config, fileInfo) {
 
   const fields = {
     documentName: fileInfo.fileName,
-    taskType: "translation",
+    taskType: config.taskType || "translation",
     sourceLang: config.sourceLang,
     targetLang: config.targetLang,
     engine: config.engine,
@@ -5277,7 +5322,7 @@ async function writeBinaryFile(filePath, bytes) {
   throw new Error("当前环境不支持写入文件（缺少 IOUtils.write）。");
 }
 
-async function downloadBatchTaskOutput(config, fileInfo, payload) {
+async function downloadBatchTaskOutput(config, fileInfo, payload, destination) {
   const rawOutputURL = extractMonoOutputUrl(payload);
   const outputURL = resolveBatchOutputURL(config?.baseURL, rawOutputURL);
   if (!outputURL) {
@@ -5303,7 +5348,7 @@ async function downloadBatchTaskOutput(config, fileInfo, payload) {
   }
 
   const outputName = TRANSLATED_PDF_FILE_NAME;
-  const outputPath = joinPath(sourceDir, outputName);
+  const outputPath = destination || joinPath(sourceDir, outputName);
   await writeBinaryFile(outputPath, bytes);
 }
 
