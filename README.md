@@ -1,58 +1,63 @@
-Zotero的fastRead对照翻译插件
+<p align="center"><img src="bg.svg" width="84" alt="fastRead"></p>
+<h1 align="center">fastRead for Zotero</h1>
+<p align="center"><a href="README.md">English</a> · <a href="README_CN.md">简体中文</a></p>
+<p align="center">
+  <a href="https://github.com/huachuanchuan/ZoteroFastRead/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/huachuanchuan/ZoteroFastRead?label=Release&color=3355cc"></a>
+  <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-1575bc">
+  <a href="LICENSE"><img alt="AGPL-3.0-only" src="https://img.shields.io/badge/License-AGPL--3.0--only-23836b"></a>
+</p>
 
-# 简介：
+Read a paper in two languages inside Zotero. Click a translation to find the corresponding passage, or generate a separate translated PDF for printing and sharing.
 
-本插件基于 BabelDOC 开发，支持 Zotero 7、8、9 和 10.0 系列。它可以在保留英文文献原排版的同时，将原文和译文分栏对照显示，支持同步移动和隐藏原文。效果如下：
+**[Download Full for Windows x64](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Full.xpi)** · [All downloads and checksums](https://github.com/huachuanchuan/ZoteroFastRead/releases/tag/v0.5.6)
 
-![图片 1](readme-assets/image1.jpeg)
+![Original paper beside translated text, a numbered equation and a selectable table in Zotero](readme-assets/paragraph-reading.png)
 
-# 使用方法：
+## Choose a reading mode
 
-1. 在release中下载fastRead-Python.xpi文件（只需下载这一个文件即可）
-2. 打开zotero的【工具】-【插件】，然后导入xpi文件（加载有点慢请耐心等待）
-![图片 2](readme-assets/image2.jpeg)
+| | Layout-preserving PDF (原版排版) | Paragraph view (段落对照) |
+|---|---|---|
+| Best for | Keeping page layout and viewing a standalone translation | Reading across columns, adjusting text size and checking the original |
+| Output | A translated PDF beside the source file | A reading view with locally saved paragraphs and source positions |
+| Navigation | Side-by-side PDFs with synchronized scrolling | Click translated passages to locate the original, or hide either side |
+| Figures and math | BabelDOC lays out the translated pages | Figures and display equations use original crops. Regular tables can be selected or viewed as images |
 
-![图片 3](readme-assets/image3.jpeg)
+Paragraph view uses local OCR for pages without a text layer. The supplied recognition data covers English and Simplified Chinese. Check complex tables, symbols and reading order against the original.
 
-3. 在zotero的【编辑】-【设置】-【fastRead设置】配置API key（默认为deepseek），然后点击测试连接，等待结果，如果为绿色则表示模型以接通，可以选择启用。
-![图片 4](readme-assets/image4.jpeg)
+## Install one edition
 
-![图片 5](readme-assets/image5.jpeg)
+The two editions share a plugin ID and offer the same reading modes. **Full is the easiest installation.** This release was tested on Windows x64 with Zotero 10.0.11.
 
-4. 单文件翻译
-右键要翻译的文件，选择【fastRead对照翻译】，等待结果即可（翻译时长由文章长度、API响应速度和代码运行速度决定，一般一篇文章耗时在5分钟左右）。
+| Edition | Download | Setup |
+|---|---|---|
+| Full | [Windows Full XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Full.xpi) | Includes Python, BabelDOC 0.8.2 and OCR data. No separate Python installation. |
+| Lite | [Windows Lite XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Lite.xpi) and [setup-lite.cmd](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/setup-lite.cmd) | Requires 64-bit CPython 3.12. Close Zotero, run the setup script and wait for “fastRead Lite is ready”. |
 
-![图片 6](readme-assets/image6.jpeg)
+Lite installs pinned dependencies and OCR files in `%LOCALAPPDATA%\fastread\lite-312`. The XPI is smaller, but the dependencies still take disk space. If setup cannot find Python, set `FASTREAD_PYTHON` to the full path of your Python 3.12 executable and run the script again.
 
-5. 批量翻译
-点击【工具】-【fastRead批量翻译】，选择要翻译的文件所在的文库，勾选要翻译的PDF（已翻译的为灰色无法选择），最后点击开始翻译然后等待结果即可。
+1. In Zotero, open **Tools → Plugins**, select the gear menu, and choose **Install Plugin From File**. Select the XPI and restart Zotero.
+2. Select a PDF and open **fastRead** in the right sidebar. In **Settings (设置)**, enter your provider endpoint, model name and API key. Test the connection.
+3. Under **Translate (翻译)** choose a mode, languages and model. Click **Start translation (开始翻译)**, or use **Batch selection (批量选择)** to choose several PDFs.
+4. Follow progress or cancel a job in **Tasks (任务)**. Use **History (历史)** to reopen an existing translation.
 
-查看方式：右键要阅读的PDF选择【fastRead对照翻译】即可查看
+![Selecting a translation mode in the fastRead sidebar](readme-assets/translation-modes.png)
 
-![图片 7](readme-assets/image7.jpeg)
+The screenshots use synthetic papers and a local mock service. The sidebar currently uses Chinese labels.
 
-![图片 8](readme-assets/image8.jpeg)
+## Common questions
 
-# 注意！！！
-如果您的电脑属于**新电脑**或者电脑中**不存在Python环境和VC++运行库**，您需要打开命令提示符（先按win+R再输入cmd进入）通过下面两条命令进行安装：
-```
-winget install Microsoft.VCRedist.2015+.x64
-```
-```
-winget install Python.Python.3.12
-```
+**Do I need an API key?** Both editions need a configured translation provider. The backend runs locally and sends text to your provider. Check the provider's fees and data policy before translating confidential documents. Initial layout translation can also download models, fonts and tokenizer assets.
 
+**Where are my translations?** Layout mode writes a translated PDF next to your original. Paragraph records and history are in the Zotero profile's `fastread` folder. Use History before creating a new translation, as a different model or configuration can incur new charges.
 
-# 不足之处
+**How do I upgrade?** Install the official XPI manually once if you used 0.4.3 or a 0.5.6 test build. Full and Lite use separate update feeds. To switch editions, install the other XPI over the current one. Run Lite setup first when switching to Lite.
 
-1. 由于各种原因，现在文献翻译速率较慢，需要耐心等待（平均5min左右翻译一篇）。建议使用者在第一天晚上开始翻译，第二天即可全部翻译完成。对于急于看文献的使用者不建议使用本插件。
-2. 插件由作者 vibe coding 完成，所以作者未发现的问题恳请使用者反馈。
-3. 作者目前大模型只测试了 deepseek 和 qwen，使用者接入其他模型的时候有错误可以及时向作者反馈。
-谢谢大家！
+**Having trouble?** Check the model connection, wait for first-use downloads and make sure the PDF is available locally. For Lite, verify the setup finished successfully. [Report an issue](https://github.com/huachuanchuan/ZoteroFastRead/issues) with your Zotero version, edition and steps to reproduce. Remove keys and private document content.
 
-# 开源协议
+## Development and credits
 
-本项目采用 **GNU Affero General Public License v3.0** 开源。
+See [BUILDING.md](BUILDING.md) for reproducible Windows builds. Other platforms and Zotero versions were not tested for this release. The integration tests use a local model simulator.
 
-- SPDX: `AGPL-3.0-only`
-- 许可证全文见：`LICENSE`
+Built with [BabelDOC](https://github.com/funstory-ai/BabelDOC), [PyMuPDF](https://github.com/pymupdf/PyMuPDF) and [Tesseract OCR data](https://github.com/tesseract-ocr/tessdata_fast). Thanks to [NeoRead](https://github.com/cynicalight/NeoRead) for inspiring the paragraph reading experience.
+
+[GNU AGPL v3.0 only](LICENSE)
