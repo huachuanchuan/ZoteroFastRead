@@ -1,5 +1,5 @@
 (function() {
-  const FASTREAD_READER_SCRIPT_VERSION = "0.5.6";
+  const FASTREAD_READER_SCRIPT_VERSION = "0.5.7";
   const FASTREAD_DEBUG_PREFIX = `[fastRead][reader ${FASTREAD_READER_SCRIPT_VERSION}]`;
 
   function fastReadLog(message, level = "debug") {
@@ -2781,10 +2781,12 @@
     }
     session.remoteTaskPolling = true;
     session._translationCancelRequested = false;
+    beginBackendUse();
     try {
       await submitAndLoadTranslation(session);
     }
     finally {
+      endBackendUse();
       session.remoteTaskPolling = false;
       session.remoteTask = null;
     }
@@ -2815,6 +2817,9 @@
     }
 
     const config = getRemoteTaskConfig();
+    if (!config.baseURL || LOCAL_REMOTE_BASE_URL_CANDIDATES.includes(trimTrailingSlash(config.baseURL))) {
+      await ensureBackendServerStarted();
+    }
     const resolvedBaseURL = await resolveRemoteTaskBaseURL(config, session);
     if (!resolvedBaseURL) {
       throw new Error("未配置任务 API Base URL，且未在本机发现可用服务。请在 Windows 侧访问本地服务端口（建议 0.0.0.0:8000 / :18000 / :28000），或在首选项手动填写 Base URL。");

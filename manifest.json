@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "fastRead",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "Layout-preserving PDF translation and synchronized paragraph reading with local OCR.",
   "icons": {
     "32": "bg.svg",

@@ -9,7 +9,7 @@
 
 Read a paper in two languages inside Zotero. Click a translation to find the corresponding passage, or generate a separate translated PDF for printing and sharing.
 
-**[Download Full for Windows x64](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Full.xpi)** · [All downloads and checksums](https://github.com/huachuanchuan/ZoteroFastRead/releases/tag/v0.5.6)
+**[Download Full for Windows x64](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/fastRead-0.5.7-Windows-Full.xpi)** · [All downloads and checksums](https://github.com/huachuanchuan/ZoteroFastRead/releases/tag/v0.5.7)
 
 ![Original paper beside translated text, a numbered equation and a selectable table in Zotero](readme-assets/paragraph-reading.png)
 
@@ -30,8 +30,8 @@ The two editions share a plugin ID and offer the same reading modes. **Full is t
 
 | Edition | Download | Setup |
 |---|---|---|
-| Full | [Windows Full XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Full.xpi) | Includes Python, BabelDOC 0.8.2 and OCR data. No separate Python installation. |
-| Lite | [Windows Lite XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Lite.xpi) and [setup-lite.cmd](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/setup-lite.cmd) | Requires 64-bit CPython 3.12. Close Zotero, run the setup script and wait for “fastRead Lite is ready”. |
+| Full | [Windows Full XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/fastRead-0.5.7-Windows-Full.xpi) | Includes Python, BabelDOC 0.8.2 and OCR data. No separate Python installation. |
+| Lite | [Windows Lite XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/fastRead-0.5.7-Windows-Lite.xpi) and [setup-lite.cmd](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/setup-lite.cmd) | Requires 64-bit CPython 3.12. Close Zotero, run the setup script and wait for “fastRead Lite is ready”. |
 
 Lite installs pinned dependencies and OCR files in `%LOCALAPPDATA%\fastread\lite-312`. The XPI is smaller, but the dependencies still take disk space. If setup cannot find Python, set `FASTREAD_PYTHON` to the full path of your Python 3.12 executable and run the script again.
 
@@ -49,6 +49,8 @@ The screenshots use synthetic papers and a local mock service. The sidebar curre
 **Do I need an API key?** Both editions need a configured translation provider. The backend runs locally and sends text to your provider. Check the provider's fees and data policy before translating confidential documents. Initial layout translation can also download models, fonts and tokenizer assets.
 
 **Where are my translations?** Layout mode writes a translated PDF next to your original. Paragraph records and history are in the Zotero profile's `fastread` folder. Use History before creating a new translation, as a different model or configuration can incur new charges.
+
+**When does the backend stop?** On Windows, fastRead closes its own local backend after 60 seconds of inactivity and removes the temporary program. A new task restarts it automatically. Your saved translations and reading history stay available.
 
 **How do I upgrade?** Install the official XPI manually once if you used 0.4.3 or a 0.5.6 test build. Full and Lite use separate update feeds. To switch editions, install the other XPI over the current one. Run Lite setup first when switching to Lite.
 

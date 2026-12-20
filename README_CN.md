@@ -9,7 +9,7 @@
 
 在 Zotero 里对照阅读外文论文。想核对某句话时，点击译文就能定位到原文。需要打印或单独保存时，可以生成一份保留原排版的译文 PDF。
 
-**[下载 Windows x64 完整版](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Full.xpi)** · [查看全部下载与校验值](https://github.com/huachuanchuan/ZoteroFastRead/releases/tag/v0.5.6)
+**[下载 Windows x64 完整版](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/fastRead-0.5.7-Windows-Full.xpi)** · [查看全部下载与校验值](https://github.com/huachuanchuan/ZoteroFastRead/releases/tag/v0.5.7)
 
 ![在 Zotero 中对照阅读原文、译文、带编号的公式和可选中数据的表格](readme-assets/paragraph-reading.png)
 
@@ -30,8 +30,8 @@
 
 | 版本 | 下载 | 安装准备 |
 |---|---|---|
-| Full 完整版 | [下载 Full XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Full.xpi) | 已内置 Python、BabelDOC 0.8.2 和 OCR 数据，无需单独安装 Python。 |
-| Lite 轻量版 | [下载 Lite XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Lite.xpi) 和 [setup-lite.cmd](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/setup-lite.cmd) | 需要 64 位 CPython 3.12。关闭 Zotero，双击运行安装脚本，看到“fastRead Lite is ready”后再安装插件。 |
+| Full 完整版 | [下载 Full XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/fastRead-0.5.7-Windows-Full.xpi) | 已内置 Python、BabelDOC 0.8.2 和 OCR 数据，无需单独安装 Python。 |
+| Lite 轻量版 | [下载 Lite XPI](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/fastRead-0.5.7-Windows-Lite.xpi) 和 [setup-lite.cmd](https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/setup-lite.cmd) | 需要 64 位 CPython 3.12。关闭 Zotero，双击运行安装脚本，看到“fastRead Lite is ready”后再安装插件。 |
 
 Lite 的安装脚本会把锁定版本的依赖和 OCR 数据下载到独立目录 `%LOCALAPPDATA%\fastread\lite-312`。轻量版的 XPI 较小，依赖仍会占用磁盘空间。如果找不到 Python，请将环境变量 `FASTREAD_PYTHON` 设为 Python 3.12 的 `python.exe` 完整路径后重新运行脚本。
 
@@ -49,6 +49,8 @@ Lite 的安装脚本会把锁定版本的依赖和 OCR 数据下载到独立目�
 **需要自己提供 API 密钥吗？** 两版都需要配置翻译服务。后端在本地运行，待翻译文本会发送给所选服务商。翻译前请了解服务商的收费规则和数据政策，尤其是涉及未公开文献时。首次使用原版排版可能还需下载模型、字体和分词资源。
 
 **译文存在哪里？** 原版排版会在原 PDF 旁生成译文 PDF。段落译文和历史记录保存在 Zotero 配置目录下的 `fastread` 文件夹。建议先从历史打开已有译文，切换模型或配置后重新翻译可能再次产生费用。
+
+**后台服务何时退出？** 在 Windows 上，fastRead 启动的本地后端空闲 60 秒后会自动退出并清理临时程序。新任务会自动重启后端。已保存的译文和阅读历史仍可打开。
 
 **怎样升级或切换版本？** 使用 0.4.3 或 0.5.6 测试版的用户，请手动覆盖安装一次正式版。Full 和 Lite 各自使用独立的更新地址。切换版本时直接覆盖安装另一个 XPI 即可，切换到 Lite 前请先运行环境安装脚本。
 

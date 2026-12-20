@@ -3,9 +3,9 @@
     "fastread@example.com": {
       "updates": [
         {
-          "version": "0.5.6",
-          "update_link": "https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.6/fastRead-0.5.6-Windows-Full.xpi",
-          "update_hash": "sha256:0dd50205a6c2bf3fd4b3306ed4d9436b9a460dd549b2c4f5c7eaf43698709acc",
+          "version": "0.5.7",
+          "update_link": "https://github.com/huachuanchuan/ZoteroFastRead/releases/download/v0.5.7/fastRead-0.5.7-Windows-Full.xpi",
+          "update_hash": "sha256:ed316c29836d04e06de3bc6917e468ed5f5812672951200cc0516ce3217683f6",
           "applications": {
             "zotero": {
               "strict_min_version": "7.0",

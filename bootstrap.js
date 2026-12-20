@@ -1,5 +1,5 @@
 const ADDON_ID = "fastread@example.com";
-const FASTREAD_BOOTSTRAP_VERSION = "0.5.6";
+const FASTREAD_BOOTSTRAP_VERSION = "0.5.7";
 
 function fastReadBootstrapLog(message, level = "debug") {
   const text = `[fastRead][bootstrap ${FASTREAD_BOOTSTRAP_VERSION}] ${String(message || "")}`;
@@ -500,6 +500,10 @@ let _backendStartPromise = null;
 let _backendExePath = "";
 let _backendExtractedExePath = "";
 let _backendManagedByAddon = false;
+let _backendInstance = "";
+let _backendUsers = 0;
+let _idleTimer = null;
+let _idleStopPromise = null;
 let _lastBackendHealthyBaseURL = "";
 const BACKEND_BRIDGE_GLOBAL_NAME = "ZoteroFastReadEnsureLocalBackend";
 
@@ -550,7 +554,7 @@ async function startup(addonData) {
         Zotero, IOUtils, PathUtils, addonID: ADDON_ID, icon: _rootURI + "bg.svg", pane: PREF_PANE_ID,
         getBatchTranslateConfig, getBatchSources, getBatchPreferredSourceKey, listBatchPdfFilesBySource,
         getBatchAttachmentFilePath, getFileNameFromPath, isPdfAttachmentItem, isTranslatedFileName,
-        resolveBatchRemoteBaseURL, submitBatchTranslationTask, pollBatchTaskUntilComplete,
+        beginBackendUse, endBackendUse, resolveBatchRemoteBaseURL, submitBatchTranslationTask, pollBatchTaskUntilComplete,
         cancelBatchTranslationTask, downloadBatchTaskOutput, fetchWithTimeout, buildBatchCreateTaskURL,
         waitForReaderByItemID, getParentDirectory, joinPath, TRANSLATED_PDF_FILE_NAME,
       };
@@ -648,7 +652,62 @@ function startBackendServerInBackground() {
   void ensureBackendServerStarted();
 }
 
+function beginBackendUse() {
+  _backendUsers++;
+  if (_idleTimer !== null) clearTimeout(_idleTimer);
+  _idleTimer = null;
+}
+
+function endBackendUse() {
+  _backendUsers--;
+  scheduleIdleShutdown();
+}
+
+function scheduleIdleShutdown() {
+  if (_backendUsers || !_backendManagedByAddon || !_backendInstance || _idleTimer !== null || _idleStopPromise) return;
+  _idleTimer = setTimeout(() => {
+    _idleTimer = null;
+    if (_backendUsers || !_backendManagedByAddon || !_backendProcess) return;
+    _idleStopPromise = stopIdleBackend(_backendProcess).finally(() => {
+      _idleStopPromise = null;
+      scheduleIdleShutdown();
+    });
+    return _idleStopPromise;
+  }, 60000);
+}
+
+async function stopIdleBackend(process) {
+  if (!_backendInstance) return;
+  try {
+    // Never kill a busy worker or try other ports on an idle timeout.
+    if (!(await isBackendHealthy()) || _backendUsers || _backendProcess !== process) return;
+    const base = _lastBackendHealthyBaseURL;
+    if (!LOCAL_REMOTE_BASE_URL_CANDIDATES.includes(base)) return;
+    const response = await fetchWithTimeout(`${base}/shutdown`, {
+      method: "POST", headers: { "X-FastRead-Idle": _backendInstance }, cache: "no-store"
+    }, 3000);
+    if (!response.ok) return;
+    for (let i = 0; i < 100 && process.isRunning; i++) await delay(100);
+    if (process === _backendProcess && !process.isRunning) backendExited(process);
+  }
+  catch (error) {
+    fastReadBootstrapLog(`idle shutdown deferred: ${error}`);
+  }
+}
+
+function backendExited(process) {
+  if (process !== _backendProcess) return;
+  _backendProcess = null;
+  _backendProcessObserver = null;
+  _backendManagedByAddon = false;
+  _backendInstance = "";
+  if (_idleTimer !== null) clearTimeout(_idleTimer);
+  _idleTimer = null;
+  cleanupMaterializedBackendExecutable();
+}
+
 async function ensureBackendServerStarted() {
+  if (_idleStopPromise) await _idleStopPromise;
   if (_backendStartPromise) {
     await _backendStartPromise;
     return isBackendHealthy();
@@ -673,7 +732,7 @@ async function ensureBackendServerStarted() {
       Zotero.logError("fastRead Lite: run setup-lite.cmd before starting Zotero.");
       return;
     }
-    if (requireBundledBackend) {
+    if (requireBundledBackend && Services.appinfo.OS !== "WINNT") {
       await shutdownExistingLocalBackendServer();
     }
 
@@ -687,6 +746,7 @@ async function ensureBackendServerStarted() {
     })
     .finally(() => {
       _backendStartPromise = null;
+      scheduleIdleShutdown();
     });
 
   await _backendStartPromise;
@@ -758,6 +818,26 @@ function ensureBackendFileExecutable(file) {
   }
 }
 
+function trackBackendExecutable(tempDir, currentName) {
+  // Windows can keep the EXE locked past Zotero shutdown. Retry only names
+  // saved by this profile, never sweep another running profile's temp files.
+  const key = "extensions.fastread.pendingBackendCleanup";
+  const pending = [];
+  for (const name of readPref(key).split("|")) {
+    if (!/^fastread-backend-\d+-\d+-fastread-server\.exe$/.test(name) || name === currentName) continue;
+    try {
+      const old = tempDir.clone();
+      old.append(name);
+      if (old.exists() && old.isFile() && !old.isSymlink()) old.remove(false);
+    }
+    catch (_error) {
+      pending.push(name);
+    }
+  }
+  pending.push(currentName);
+  Zotero.Prefs.set(key, pending.join("|"), true);
+}
+
 function extractBackendEntry(zipReader, tempDir, entryPath, { executable = false } = {}) {
   const entryName = String(entryPath || "")
     .split("/")
@@ -776,6 +856,9 @@ function extractBackendEntry(zipReader, tempDir, entryPath, { executable = false
   }
 
   _backendExtractedExePath = extractedFile.path;
+  if (executable && Services.appinfo.OS === "WINNT") {
+    trackBackendExecutable(tempDir, extractedFile.leafName);
+  }
   return extractedFile.path;
 }
 
@@ -1071,7 +1154,8 @@ async function startBackendServer(scriptPath, options = {}) {
     args = [];
   }
   if (Services.appinfo.OS === "WINNT") {
-    args.push("--zotero-pid", String(Services.appinfo.processID));
+    _backendInstance = Services.uuid.generateUUID().toString();
+    args.push("--zotero-pid", String(Services.appinfo.processID), "--instance-id", _backendInstance);
   }
 
   try {
@@ -1083,11 +1167,7 @@ async function startBackendServer(scriptPath, options = {}) {
         if (topic !== "process-finished" && topic !== "process-failed") {
           return;
         }
-        if (_backendProcess === process) {
-          _backendProcess = null;
-        }
-        _backendProcessObserver = null;
-        _backendManagedByAddon = false;
+        backendExited(process);
       }
     };
 
@@ -1150,6 +1230,9 @@ async function tryUpgradeBackendToLatestServerScript() {
 }
 
 async function stopBackendServer() {
+  if (_idleTimer !== null) clearTimeout(_idleTimer);
+  _idleTimer = null;
+  if (_idleStopPromise) await _idleStopPromise;
   const processRef = _backendProcess;
   const managedByAddon = _backendManagedByAddon;
   _backendProcess = null;
@@ -1162,21 +1245,12 @@ async function stopBackendServer() {
   }
 
   try {
-    if (managedByAddon) {
-      const shutdownTargets = _lastBackendHealthyBaseURL
-        ? [_lastBackendHealthyBaseURL, ...LOCAL_REMOTE_BASE_URL_CANDIDATES]
-        : [...LOCAL_REMOTE_BASE_URL_CANDIDATES];
-      for (const candidate of shutdownTargets) {
-        const base = trimTrailingSlash(candidate);
-        if (!base) {
-          continue;
-        }
-        try {
-          await fetchWithTimeout(`${base}/shutdown`, { method: "POST", cache: "no-store" }, 1200);
-          break;
-        }
-        catch (_error) {
-        }
+    if (managedByAddon && await isBackendHealthy()) {
+      const base = _lastBackendHealthyBaseURL;
+      try {
+        await fetchWithTimeout(`${base}/shutdown`, { method: "POST", cache: "no-store" }, 1200);
+      }
+      catch (_error) {
       }
     }
 
@@ -1263,6 +1337,7 @@ async function isBackendHealthy() {
       const payload = await response.json().catch(() => ({}));
       const service = String(payload?.service || "").toLowerCase();
       const status = String(payload?.status || "").toLowerCase();
+      if (_backendInstance && payload.instance !== _backendInstance) continue;
       if (service === "fastread-server" && status === "ok") {
         _lastBackendHealthyBaseURL = target;
         return true;
@@ -2561,6 +2636,7 @@ async function openBatchTranslateDialog(win) {
     let done = 0;
     let failed = 0;
 
+    beginBackendUse();
     try {
       const config = getBatchTranslateConfig();
       const baseURL = await resolveBatchRemoteBaseURL(config);
@@ -2658,6 +2734,7 @@ async function openBatchTranslateDialog(win) {
       Zotero.logError(`fastRead batch translate startup failed: ${error}`);
     }
     finally {
+      endBackendUse();
       setRunning(false);
       if (!state.running) {
         win.setTimeout(() => setProgress(100, false), 500);
@@ -4066,6 +4143,7 @@ async function testRemoteAPIConnection(button, statusNode, selectionOverride = n
     ? "未填写 URL，正在自动探测本地服务并测试 AI 连接..."
     : "正在测试 AI 连接...", "info");
   button.disabled = true;
+  beginBackendUse();
 
   try {
     if (!configuredBaseURL || isLocalFastReadBaseURL(configuredBaseURL)) {
@@ -4226,6 +4304,7 @@ async function testRemoteAPIConnection(button, statusNode, selectionOverride = n
     setStatus(statusNode, `连接失败: ${error.message}`, "error");
   }
   finally {
+    endBackendUse();
     button.disabled = false;
   }
 }

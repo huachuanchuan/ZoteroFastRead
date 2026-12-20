@@ -1242,7 +1242,7 @@ def write_text_pdf(text_pages: List[str], output_path: Path, title: str) -> None
 
 @app.get("/health")
 async def health() -> Dict[str, str]:
-    return {"status": "ok", "service": "fastread-server"}
+    return {"status": "ok", "service": "fastread-server", "instance": getattr(app.state, "instance_id", "")}
 
 
 @app.get("/api/meta")
@@ -1265,6 +1265,12 @@ async def backend_meta() -> Dict[str, Any]:
 @app.post("/shutdown")
 async def shutdown(request: Request) -> Dict[str, str]:
     local_server = getattr(request.app.state, "local_server", None)
+    idle = request.headers.get("X-FastRead-Idle")
+    if idle is not None:
+        if not idle or idle != getattr(request.app.state, "instance_id", "") or local_server is None:
+            raise HTTPException(status_code=409, detail="Different backend instance")
+        if TASK_RUNNERS:
+            raise HTTPException(status_code=409, detail="Translation still active")
     if local_server is not None:
         local_server.should_exit = True
     else:
@@ -1388,6 +1394,8 @@ async def create_task(
         )
         # No await between this lookup and registering a new task. Concurrent uploads
         # can hash independently, but only the first request starts a translation.
+        if getattr(getattr(request.app.state, "local_server", None), "should_exit", False):
+            raise HTTPException(status_code=503, detail="Backend is shutting down")
         cached = TASKS.get(TASK_KEY_CACHE.get(cache_key))
         if cached is not None:
             if cached.status in {"queued", "processing"}:
@@ -1567,6 +1575,8 @@ if __name__ == "__main__":
     _startup_log(f"starting uvicorn port={selected_port}")
     local_server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=selected_port))
     app.state.local_server = local_server
+    if sys.argv[-2:-1] == ["--instance-id"]:
+        app.state.instance_id = sys.argv[-1]
     if os.name == "nt" and sys.argv[1:2] == ["--zotero-pid"]:
         # Zotero can close its network stack before the add-on's shutdown POST.
         import threading

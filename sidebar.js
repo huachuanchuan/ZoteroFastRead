@@ -294,6 +294,7 @@ function createFastReadSidebar() {
   async function run(job) {
     job.started = true;
     const { config, file } = job;
+    beginBackendUse();
     try {
       if (!config.apiKey) throw new Error("请先在 fastRead 设置中配置模型密钥。");
       config.baseURL = await resolveBatchRemoteBaseURL(config);
@@ -329,6 +330,7 @@ function createFastReadSidebar() {
       }
     }
     finally {
+      endBackendUse();
       if (job.cancelled) job.status = "cancelled";
       job.config = null;
       refresh();
